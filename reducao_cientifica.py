@@ -170,6 +170,55 @@ def _filtrar_referencias_robusto(std, magnitudes, limiar=2.5, minimo=8, max_iter
     return ativos, detalhes
 
 
+
+
+def _filtrar_sinal_dinamico(grouped, s_v, alinhadas, valid):
+    """Uma máscara para todas as bandas, a partir de SINAL / ruído do céu.
+
+    A variabilidade das aberturas de céu é um indicador de ruído empírico,
+    NÃO um SNR fotométrico absoluto (não inclui necessariamente Poisson da fonte).
+    O escore de cada estrela é o menor entre as bandas disponíveis. Detecta
+    somente valores anormalmente baixos na distribuição de log(escore), sem
+    limiar de SNR, número de estrelas ou fração predeterminados.
+    """
+    n = len(s_v)
+    todas = np.ones(n, dtype=bool)
+    if n < 12:
+        return todas, False
+    escores = []
+    bandas = {'fitsV':s_v}
+    for banda in ('fitsB','fitsR'):
+        if banda in grouped:
+            bandas[banda] = alinhadas[banda].loc[valid].reset_index(drop=True)
+    for banda, fontes in bandas.items():
+        # Mesma área de abertura e mesmas posições de céu da redução.
+        ruido = float(grouped[banda]['ceu_dp_amostral'].iloc[0])
+        flux = pd.to_numeric(fontes['flux_liquido'], errors='coerce').to_numpy(float)
+        if not np.isfinite(ruido) or ruido <= 0:
+            return todas, False
+        escores.append(flux / ruido)
+    menor = np.min(np.column_stack(escores), axis=1)
+    if not np.all(np.isfinite(menor) & (menor > 0)):
+        # Referências não positivas já deveriam ter sido removidas antes.
+        return todas, False
+    logq = np.log(menor)
+    centro = float(np.median(logq))
+    sigma_robusta = float(1.4826*np.median(np.abs(logq-centro)))
+    if not np.isfinite(sigma_robusta) or sigma_robusta <= 1e-10:
+        return todas, False
+    # Limiar adaptativo: ruído da imagem e distribuição observada de sinal.
+    # Um MAD abaixo da mediana é uma regra pré-definida; não otimiza cores.
+    escolhidas = logq >= (centro - sigma_robusta)
+    if np.all(escolhidas):
+        return todas, False
+    # A calibração exige variedade de cores: na falta dela, conservar a amostra.
+    jk = (pd.to_numeric(s_v['j'],errors='coerce').to_numpy(float)
+          -pd.to_numeric(s_v['k'],errors='coerce').to_numpy(float))
+    if int(escolhidas.sum()) < 8 or np.ptp(jk[escolhidas]) < .05:
+        return todas, True
+    return escolhidas, False
+
+
 def _diagnostico_ceu(df, exposicao, band):
     """Avaliação não intrusiva; não modifica a subtração mediana do céu."""
     sky = df[df.tipo == 'sky'].copy()
@@ -266,7 +315,19 @@ def processar(table, datadir):
         if len(s_v)<4:
             raise ValueError(f'Exposição {i+1}: apenas {len(s_v)} referências válidas; são necessárias pelo menos 4 para ajustar as transformações.')
         if len(s_v)<8: alertas.append({'exposicao':i+1,'nivel':'Atenção','mensagem':f'Apenas {len(s_v)} estrelas utilizáveis; calibração potencialmente instável.'})
-        if len(s_v)<len(s_v_total): alertas.append({'exposicao':i+1,'nivel':'Informativo','mensagem':f'{len(s_v_total)-len(s_v)} referências excluídas por cor/fluxo/associação.'})
+
+        # Primeiro: um único filtro dinâmico de qualidade fotométrica, antes
+        # de qualquer ajuste e sem depender da magnitude ou cor do objeto.
+        mascara_sinal, insuficiente = _filtrar_sinal_dinamico(grouped, s_v, alinhadas, valid)
+        if insuficiente:
+            alertas.append({'exposicao':i+1,'nivel':'Atenção',
+                            'mensagem':'Seleção de qualidade limitada pela quantidade ou variedade de cores das referências.'})
+        s_v = s_v.loc[mascara_sinal].reset_index(drop=True)
+        # Máscara conjunta preserva a correspondência das estrelas entre bandas.
+        alinhadas_validas = {}
+        for band in ('fitsB','fitsR'):
+            if band in grouped:
+                alinhadas_validas[band] = alinhadas[band].loc[valid].reset_index(drop=True).loc[mascara_sinal].reset_index(drop=True)
         std = _transformar_2mass(pd.to_numeric(s_v.j).reset_index(drop=True), pd.to_numeric(s_v.k).reset_index(drop=True))
         std['B'] = std['V'] + std['B-V']
         std['R'] = std['V'] - std['V-R']
@@ -275,12 +336,10 @@ def processar(table, datadir):
         mags = {'fitsV': s_v.m_inst.to_numpy(float)}
         for band in ('fitsB','fitsR'):
             if band in grouped:
-                mags[band] = alinhadas[band].loc[valid,'m_inst'].to_numpy(float)
+                mags[band] = alinhadas_validas[band]['m_inst'].to_numpy(float)
         mascara_robusta, detalhes_rejeicao = _filtrar_referencias_robusto(std, mags)
         removidas = int(np.sum(~mascara_robusta))
-        if removidas:
-            alertas.append({'exposicao':i+1,'nivel':'Informativo',
-                            'mensagem':f'{removidas} estrelas discrepantes removidas; coeficientes recalculados.'})
+
         for detalhe in detalhes_rejeicao:
             if 'interrompida' in detalhe:
                 alertas.append({'exposicao':i+1,'nivel':'Atenção','mensagem':detalhe})
@@ -291,7 +350,7 @@ def processar(table, datadir):
         o = {'fitsV': o_v}
         for band in ('fitsB', 'fitsR'):
             if band in grouped:
-                s[band] = alinhadas[band].loc[valid].reset_index(drop=True).loc[mascara_robusta].reset_index(drop=True)
+                s[band] = alinhadas_validas[band].loc[mascara_robusta].reset_index(drop=True)
                 o[band] = grouped[band][grouped[band].tipo=='obj'].reset_index(drop=True)
         v = s_v.m_inst.to_numpy(float)
         vo = float(o_v.m_inst.iloc[0])

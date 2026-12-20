@@ -995,10 +995,47 @@ def reducao(dirname):
             with open(diagnostico,encoding='utf-8') as diagnostico_file:
                 info = json.load(diagnostico_file)
             resultado['Selecao'] = pd.DataFrame([{'criterio':key,'quantidade':value} for key,value in info.items()])
+        # Arquivo de entrega: somente JD, V, B-V, V-R e dispersões.
+        # As tabelas diagnósticas continuam calculadas internamente.
+        from astropy.time import Time
+        por_exposicao = {}
+        for numero, arquivo_v in enumerate(datadir['fitsV'], start=1):
+            cabecalho = fits.getheader(pasta / arquivo_v)
+            jd = None
+            for campo, incremento in (('JD',0), ('JD-OBS',0), ('MJD-OBS',2400000.5), ('MJD',2400000.5)):
+                try:
+                    valor = float(cabecalho[campo]) + incremento
+                    if np.isfinite(valor):
+                        jd = valor
+                        break
+                except (KeyError, ValueError, TypeError):
+                    pass
+            if jd is None and cabecalho.get('DATE-OBS'):
+                try:
+                    jd = float(Time(str(cabecalho['DATE-OBS']), format='isot', scale='utc').jd)
+                except (ValueError, TypeError):
+                    try:
+                        jd = float(Time(str(cabecalho['DATE-OBS'])).jd)
+                    except (ValueError, TypeError):
+                        pass
+            por_exposicao[numero] = jd
+        res = resultado['Resumo']
+        registros = []
+        criticas = resultado['Alertas']
+        for numero in sorted(por_exposicao):
+            exposicao = res[res['exposicao']==numero].set_index('grandeza')
+            linha = {'JD (UTC)':por_exposicao[numero]}
+            for indice in ('V','B-V','V-R'):
+                linha[indice] = float(exposicao.loc[indice,'mediana']) if indice in exposicao.index else None
+                linha['DP('+indice+')'] = float(exposicao.loc[indice,'dp_amostral']) if indice in exposicao.index else None
+            relevantes = criticas[(criticas.exposicao==numero) & (criticas.nivel=='Atenção')]
+            linha['Alerta'] = '; '.join(relevantes.mensagem.astype(str)) if len(relevantes) else ''
+            if linha['JD (UTC)'] is None:
+                linha['Alerta'] = (linha['Alerta']+'; ' if linha['Alerta'] else '')+'JD ausente no cabeçalho FITS.'
+            registros.append(linha)
         saida = pasta / 'reducao_reformulada.xlsx'
         with pd.ExcelWriter(saida, engine='openpyxl') as writer:
-            for nome, dados in resultado.items():
-                dados.to_excel(writer, sheet_name=nome, index=False)
+            pd.DataFrame(registros).to_excel(writer, sheet_name='Resultados', index=False)
         return send_file(saida, as_attachment=True, download_name='reducao_reformulada.xlsx')
     except (ValueError, KeyError, FileNotFoundError, IndexError) as exc:
         return f'Não foi possível reduzir os dados: {str(exc)}', 400
