@@ -692,7 +692,18 @@ def selecionar_automaticamente():
             return jsonify(erro='WCS inválido: cantos da imagem não possuem coordenadas finitas.'),400
         radius = (float(np.max(separacoes)) + 10/3600.) * u.deg
         etapa = 'consulta ao catálogo 2MASS'
-        catalog=Irsa.query_region(center,catalog='fp_psc',spatial='Cone',radius=radius)
+        # Astroquery/IRSA limita consultas a 500 linhas por padrao. Num campo
+        # estelar denso isso entrega somente uma parcela espacial do 2MASS,
+        # deixando estrelas de comparacao concentradas numa borda da imagem.
+        # O limite elevado vale so para esta consulta; restaurar ao final.
+        limite_catalogo = 50000
+        limite_original = Irsa.ROW_LIMIT
+        try:
+            Irsa.ROW_LIMIT = limite_catalogo
+            catalog = Irsa.query_region(center, catalog='fp_psc', spatial='Cone', radius=radius)
+        finally:
+            Irsa.ROW_LIMIT = limite_original
+        catalogo_possivelmente_truncado = catalog is not None and len(catalog) >= limite_catalogo
         if catalog is None or len(catalog)==0:
             return jsonify(erro='Nenhuma fonte 2MASS encontrada no campo.'),400
         etapa = 'conversão numérica das colunas 2MASS'
@@ -780,7 +791,9 @@ def selecionar_automaticamente():
         py=np.asarray(py,dtype=float)
         height,width=img.shape
         margin=float(max(r+2,6))
-        counters=dict(catalogo_com_jk=int(len(indices_cat)), fora_do_campo=0,
+        counters=dict(catalogo_recebidas=int(len(catalog)),
+                      catalogo_possivelmente_truncado=bool(catalogo_possivelmente_truncado),
+                      catalogo_com_jk=int(len(indices_cat)), fora_do_campo=0,
                       sem_deteccao=0, duplicadas=0, proximo_do_objeto=0,
                       fluxo_invalido=0, aceitas=0)
         selections=[]
@@ -849,6 +862,12 @@ def selecionar_automaticamente():
             for i,(x,y) in enumerate(sky):
                 rows.append(dict(banda=bandkey,tipo='sky',x=float(x),y=float(y),ra=None,dec=None,j=None,k=None,flux=float(medir_fluxo(a,x,y,r)),colors='blue',sid=f'sky{i+1}'))
         avisos=[]
+        if catalogo_possivelmente_truncado:
+            avisos.append('Consulta 2MASS atingiu 50.000 fontes; a cobertura do campo pode estar incompleta.')
+        # Verificar cobertura espacial, sem descartar estrelas validas e sem bloquear a reducao.
+        quadrantes={(int(c['x'] >= width/2), int(c['y'] >= height/2)) for c in selected}
+        if len(selected)>=4 and len(quadrantes)<3:
+            avisos.append(f'Estrelas de comparacao concentradas em {len(quadrantes)} quadrante(s); inspecione o ajuste.')
         if len(sky)<12: avisos.append(f'Apenas {len(sky)} regiões de céu; a dispersão do fundo pode ser pouco representativa.')
         if len(selected)<8: avisos.append(f'Apenas {len(selected)} estrelas válidas; confira a estabilidade dos coeficientes.')
         if len(selected) and np.ptp([c['j']-c['k'] for c in selected])<0.2: avisos.append('Intervalo J-K estreito; ajuste de cor pode ser instável.')
