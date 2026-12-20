@@ -459,6 +459,18 @@ async function selecionar_automaticamente(source, ref, ganho, movimento) {
         window.alert('Marque um único objeto na imagem de referência antes da seleção automática.');
         return;
     }
+    // Em sequências de objetos móveis, cada arquivo deve receber seu próprio
+    // optocentro antes da seleção automática. Nunca reutilizar o primeiro.
+    if(movimento.value === 'movel') {
+        const imagens = Object.keys(source.data.banda.reduce((acc,b)=>{acc[b]=true; return acc;},{}));
+        // A validação definitiva é feita no servidor usando a lista dos FITS carregados.
+        for(const imagem of imagens) {
+            if(objetos.filter(o=>o.banda===imagem).length > 1) {
+                window.alert('Há mais de um optocentro marcado em '+imagem+'.');
+                return;
+            }
+        }
+    }
     // Seleção automática solicitada explicitamente: não pedir confirmação redundante.
     try {
         const response = await fetch(`${window.origin}/selecionar_automaticamente`,{
@@ -482,15 +494,49 @@ async function selecionar_automaticamente(source, ref, ganho, movimento) {
 }
 
 
-async function salvar_e_reduzir(source, base, dirname, diagnostico=false) {
-    const data=make_entry(source.data);
-    if(!data.x.length) {window.alert('Marque o objeto e selecione estrelas e céu.');return;}
+async function salvar_e_reduzir(source,base,dirname,diagnostico=false,ref=null,ganho=null,movimento=null) {
+    const data = source.data;
+    const objetos = [];
+    for (let i=0;i<data.x.length;i++) {
+        if (data.tipo[i] === 'obj') {
+            objetos.push({tipo:'obj', banda:data.banda[i], x:data.x[i], y:data.y[i]});
+        }
+    }
+    if ((movimento.value==='fixo' && objetos.length !== 1) ||
+        (movimento.value==='movel' && objetos.length === 0)) {
+        window.alert(movimento.value==='fixo' ?
+          'No modo Fixo, marque o objeto somente uma vez.' :
+          'No modo Móvel, marque o objeto uma vez em cada FITS.');
+        return;
+    }
     try {
-        const response=await fetch(`${window.origin}/resultado`,{
+        // Nenhum dado manual de estrelas ou de ceu e utilizado.
+        // A selecao e refeita em todas as reducoes com os FITS correntes.
+        const response = await fetch(`${window.origin}/selecionar_automaticamente`,{
             method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},
-            body:JSON.stringify(data)
+            body:JSON.stringify({referencia:ref.value,objetos,
+                                 ganho_manual:ganho.value,movimento:movimento.value})
         });
-        if(!response.ok) throw new Error('Falha ao salvar medições.');
+        const result = await response.json();
+        if(!response.ok) throw new Error(result.erro || 'Falha na selecao automatica.');
+        const keys = ['ra','dec','x','y','flux','j','k','tipo','banda','sid','colors'];
+        const next={};
+        keys.forEach(k=>next[k]=result.linhas.map(row=>row[k] ?? null));
+        carregamentoAutomatico=true;
+        source.data=next;
+        source.change.emit();
+        carregamentoAutomatico=false;
+        const saved = await fetch(`${window.origin}/resultado`,{
+            method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify(make_entry(next))
+        });
+        if(!saved.ok) {
+            const detail=await saved.text();
+            throw new Error('Falha ao salvar medicoes: '+detail.slice(0,250));
+        }
         window.location.href=base+'reducao/'+encodeURIComponent(dirname)+(diagnostico?'?diagnostico=1':'');
-    } catch(err) {window.alert(err.message);} 
+    } catch(err) {
+        carregamentoAutomatico=false;
+        window.alert(err.message);
+    }
 }
