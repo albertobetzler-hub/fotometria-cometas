@@ -649,6 +649,10 @@ def selecionar_automaticamente():
         w=WCS(fits.getheader(session['wcs']))
         if not w.has_celestial:
             return jsonify(erro='Primeiro obtenha a solução WCS com sua chave Astrometry.net.'),400
+        wcs_header=fits.getheader(session['wcs'])
+        wx,wy=wcs_header.get('NAXIS1'),wcs_header.get('NAXIS2')
+        if wx is not None and wy is not None and (int(wx),int(wy)) != (img.shape[1],img.shape[0]):
+            return jsonify(erro='A solução WCS refere-se a uma imagem de dimensões diferentes. Use uma referência astrométrica das imagens alinhadas.'),400
         # A caixa de ganho é opcional na interface: campo vazio não é 0 nem string válida.
         ganho_manual=req.get('ganho_manual')
         if ganho_manual is None or str(ganho_manual).strip() == '':
@@ -743,62 +747,88 @@ def selecionar_automaticamente():
                 try: sat=float(sat) if sat is not None else None
                 except (ValueError,TypeError): sat=None
                 series.append((bandkey,a,float(med),float(sig),gain,sat))
-        etapa = 'associação astrométrica e cálculo de SNR das estrelas'
-        candidates0=[]
-        n_candidatas=len(candidates)
-        used_catalog=set()
-        used_xy=[]
-        for num_candidato,candidate in enumerate(candidates,1):
-            etapa=f'associação/SNR: estrela candidata {num_candidato} de {len(candidates)}'
-            x,y=float(candidate['x']),float(candidate['y'])
-            if np.hypot(x-obj[0],y-obj[1])<4*r: continue
-            if any(np.hypot(x-px,y-py)<max(3*r,6) for px,py in used_xy):continue
-            ra,dec=w.all_pix2world(x,y,0)
-            ra,dec=float(ra),float(dec)
-            if not (np.isfinite(ra) and np.isfinite(dec)): continue
-            a0,d0=np.deg2rad([ra,dec]).astype(np.float64)
-            xyz=np.array([np.cos(d0)*np.cos(a0),np.cos(d0)*np.sin(a0),np.sin(d0)],dtype=np.float64)
-            cos_sep=cat_xyz @ xyz
-            matched=int(np.argmax(cos_sep))
-            if cos_sep[matched]<cos_limiar: continue
-            ix=int(indices_cat[matched])
-            if ix in used_catalog:continue
-            j,k=float(j_cat[ix]),float(k_cat[ix])
-            # A seleção de estrelas usa apenas o intervalo J-K solicitado.
-            # A validade matemática do fluxo permanece obrigatória: sem fluxo
-            # líquido positivo em cada banda não há magnitude instrumental.
-            measurements={}
-            valid=True
-            for bandkey,a,med,sig,gain,sat in series:
-                etapa=f'fluxo: candidata {num_candidato}, imagem {bandkey}'
-                try:
-                    flux=float(medir_fluxo(a,x,y,r))
-                    net=flux - float(np.pi*r*r)*float(med)
-                except (ValueError, TypeError, OverflowError):
-                    valid=False;break
-                if not (np.isfinite(flux) and np.isfinite(net) and net>0):
-                    valid=False;break
-                measurements[bandkey]=flux
-            if not valid:continue
-            used_catalog.add(ix)
-            used_xy.append((x,y))
-            candidates0.append(dict(x=x,y=y,ra=ra,dec=dec,j=j,k=k,peak=candidate.get("peak",0.),fluxes=measurements))
-        etapa = 'seleção de todas as estrelas válidas por J-K'
-        selected=selecionar_equilibradas(candidates0)
         etapa = 'seleção das regiões de céu'
-        sky=selecionar_ceu(img,r,candidates,obj,minimo=3,desejado=30)
-        # Evitar regiões contaminadas em qualquer banda, não apenas na referência.
+        # Primeiro estimar o fundo através das MESMAS aberturas de céu que serão
+        # utilizadas na redução. O teste anterior subtraía a mediana global de
+        # pixels, inconsistente com a etapa científica seguinte.
+        sky = selecionar_ceu(img, r, candidates, obj, minimo=3, desejado=30)
         sky_validas=[]
-        for x,y in sky:
+        for sx,sy in sky:
             livre=True
             for _,a,med,sig,_,_ in series:
                 area=np.pi*r*r
-                if abs(medir_fluxo(a,x,y,r)-area*med)>3*max(1.,sig)*np.sqrt(area):
-                    livre=False;break
-            if livre:sky_validas.append((x,y))
+                if abs(medir_fluxo(a,sx,sy,r)-area*med)>3*max(1.,sig)*np.sqrt(area):
+                    livre=False
+                    break
+            if livre:
+                sky_validas.append((float(sx),float(sy)))
         sky=sky_validas
         if len(sky)<3:
             return jsonify(erro=f'Apenas {len(sky)} regiões de céu válidas; são necessárias pelo menos 3 para estimar o fundo.'),400
+        sky_per_band={}
+        for bandkey,a,med,sig,gain,sat in series:
+            sky_per_band[bandkey]=float(np.median([medir_fluxo(a,x,y,r) for x,y in sky]))
+
+        etapa = 'projeção das estrelas 2MASS e confirmação na imagem'
+        # Usar 2MASS para propor posições e detectar localmente a estrela.
+        # Evita perder fontes por associação angular rígida de 2 arcsec.
+        # Cada fonte deve coincidir com uma detecção real (até 3.5 pixels).
+        ra_jk=np.asarray(ra_cat[indices_cat],dtype=float)
+        dec_jk=np.asarray(dec_cat[indices_cat],dtype=float)
+        px,py=w.all_world2pix(ra_jk,dec_jk,0)
+        px=np.asarray(px,dtype=float)
+        py=np.asarray(py,dtype=float)
+        height,width=img.shape
+        margin=float(max(r+2,6))
+        counters=dict(catalogo_com_jk=int(len(indices_cat)), fora_do_campo=0,
+                      sem_deteccao=0, duplicadas=0, proximo_do_objeto=0,
+                      fluxo_invalido=0, aceitas=0)
+        selections=[]
+        # Ordem por brilho do catálogo (J menor primeiro), sem limitar a quantidade.
+        for ix_local in np.argsort(j_cat[indices_cat]):
+            cat_idx=int(indices_cat[int(ix_local)])
+            sx=float(px[int(ix_local)]);sy=float(py[int(ix_local)])
+            if not(np.isfinite(sx) and np.isfinite(sy)) or not(margin<=sx<width-margin and margin<=sy<height-margin):
+                counters['fora_do_campo']+=1;continue
+            if np.hypot(sx-obj[0],sy-obj[1])<4*r:
+                counters['proximo_do_objeto']+=1;continue
+            nearby=[c for c in candidates if np.hypot(c['x']-sx,c['y']-sy)<=3.5]
+            if not nearby:
+                counters['sem_deteccao']+=1;continue
+            # posição inicial do catálogo; centroide já determinado por DAOStarFinder
+            candidate=min(nearby,key=lambda c:np.hypot(c['x']-sx,c['y']-sy))
+            x=float(candidate['x']);y=float(candidate['y'])
+            if any(np.hypot(x-c['x'],y-c['y'])<max(r,3.) for c in selections):
+                counters['duplicadas']+=1;continue
+            if np.hypot(x-obj[0],y-obj[1])<4*r:
+                counters['proximo_do_objeto']+=1;continue
+            measurements={}
+            good=True
+            for bandkey,a,med,sig,gain,sat in series:
+                etapa=f'medição da estrela 2MASS {cat_idx}, imagem {bandkey}'
+                try:
+                    flux=float(medir_fluxo(a,x,y,r))
+                    net=flux-sky_per_band[bandkey]
+                except (ValueError,TypeError,OverflowError):
+                    good=False;break
+                if not(np.isfinite(flux) and np.isfinite(net) and net>0):
+                    good=False;break
+                measurements[bandkey]=flux
+            if not good:
+                counters['fluxo_invalido']+=1;continue
+            selections.append(dict(x=x,y=y,ra=float(ra_cat[cat_idx]),
+                dec=float(dec_cat[cat_idx]),j=float(j_cat[cat_idx]),
+                k=float(k_cat[cat_idx]),peak=float(candidate.get('peak',0.)),
+                fluxes=measurements))
+            counters['aceitas']+=1
+        etapa='seleção final J-K'
+        if not selections:
+            return jsonify(erro='Nenhuma estrela 2MASS coincidiu com fontes detectadas e fluxos positivos. Verifique a solução WCS.',diagnostico=counters),400
+        selected=selecionar_equilibradas(selections)
+        with open(os.path.join(pasta,'diagnostico_selecao.json'),'w',encoding='utf-8') as diagnostico_file:
+            json.dump(counters,diagnostico_file,ensure_ascii=False,indent=2)
+        # Os rejeitados não interrompem o processamento. Diagnóstico resumido
+        # para uso no relatório, sem pop-ups intermediários.
         etapa = 'montagem das medições para a tabela'
         # Converter o retorno do WCS em escalares Python antes do JSON.
         # Astropy/NumPy podem devolver ndarrays mesmo para uma coordenada única.
@@ -826,6 +856,7 @@ def selecionar_automaticamente():
                        snr_metodo=('estimativa por ruído de céu (otimista; sem Poisson da fonte)'
                                     if any(item[4] is None for item in series)
                                     else 'céu + Poisson da fonte (ganho conhecido)'),
+                       diagnostico_selecao=counters,
                        aviso_snr=('SNR sem ganho é aproximação otimista; não equivale a incerteza fotométrica completa.'
                                   if any(item[4] is None for item in series) else ''))
     except (ValueError,KeyError,TypeError,IndexError,OSError) as exc:
@@ -940,6 +971,11 @@ def reducao(dirname):
             datadir = json.load(fh)
         table = pd.read_excel(pasta / 'data.xlsx')
         resultado = processar(table, datadir)
+        diagnostico = pasta / 'diagnostico_selecao.json'
+        if diagnostico.is_file():
+            with open(diagnostico,encoding='utf-8') as diagnostico_file:
+                info = json.load(diagnostico_file)
+            resultado['Selecao'] = pd.DataFrame([{'criterio':key,'quantidade':value} for key,value in info.items()])
         saida = pasta / 'reducao_reformulada.xlsx'
         with pd.ExcelWriter(saida, engine='openpyxl') as writer:
             for nome, dados in resultado.items():
