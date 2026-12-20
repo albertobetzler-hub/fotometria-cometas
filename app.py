@@ -310,14 +310,10 @@ def plotfits(dirname):
     reduzir.js_on_click(CustomJS(args=dict(source=source,base=request.url_root, dirname=dirname), code='''
     salvar_e_reduzir(source,base,dirname);
     '''))
-    diagnosticar = Button(label='Baixar diagnóstico', button_type='default')
-    diagnosticar.js_on_click(CustomJS(args=dict(source=source,base=request.url_root, dirname=dirname), code='''
-    salvar_e_reduzir(source,base,dirname,true);
-    '''))
     print("URL: ", f"{request.url_root}reducao/{dirname}")
     div, script = components(row(column(contrast,spinner,radio_title,radio_group, reset,copiar,auto,salvar, width=300),\
         column(graficos, tabela, sizing_mode='scale_width'),\
-        column(text1,apikey_input,text2,seletor,text3,send_astrometry,ganho_input,movimento,text4, reduzir, diagnosticar, width=200)))
+        column(text1,apikey_input,text2,seletor,text3,send_astrometry,ganho_input,movimento,text4, reduzir, width=200)))
 
     return render_template('plot.html', the_div=div, the_script=script,filename=dirdata['name'],bokeh=ver)
 
