@@ -287,18 +287,20 @@ def plotfits(dirname):
     reset_onclick(source,tabela);
     '''))
 
-    reduzir = Button(label='Reduzir (seleção automática)', button_type='primary')
-    reduzir.js_on_click(CustomJS(args=dict(source=source,base=request.url_root,dirname=dirname,
-                                        ref=seletor,ganho=ganho_input,movimento=movimento), code='''
-    salvar_e_reduzir(source,base,dirname,false,ref,ganho,movimento);
+    auto = Button(label='Selecionar estrelas e céu automaticamente', button_type='primary')
+    auto.js_on_click(CustomJS(args=dict(source=source,ref=seletor,ganho=ganho_input,movimento=movimento), code='''
+    selecionar_automaticamente(source,ref,ganho,movimento);
+    '''))
+    reduzir = Button(label='Reduzir', button_type='primary')
+    reduzir.js_on_click(CustomJS(args=dict(source=source,base=request.url_root,dirname=dirname), code='''
+    salvar_e_reduzir(source,base,dirname,false);
     '''))
     diagnosticar = Button(label='Baixar diagnóstico', button_type='default')
-    diagnosticar.js_on_click(CustomJS(args=dict(source=source,base=request.url_root,dirname=dirname,
-                                             ref=seletor,ganho=ganho_input,movimento=movimento), code='''
-    salvar_e_reduzir(source,base,dirname,true,ref,ganho,movimento);
+    diagnosticar.js_on_click(CustomJS(args=dict(source=source,base=request.url_root,dirname=dirname), code='''
+    salvar_e_reduzir(source,base,dirname,true);
     '''))
     print("URL: ", f"{request.url_root}reducao/{dirname}")
-    div, script = components(row(column(contrast,spinner,reset, width=220),\
+    div, script = components(row(column(contrast,spinner,reset,auto, width=300),\
         column(graficos, sizing_mode='scale_width'),\
         column(text1,apikey_input,text2,seletor,text3,send_astrometry,ganho_input,movimento,
                reduzir,diagnosticar, width=240)))
@@ -764,20 +766,35 @@ def selecionar_automaticamente():
         # Primeiro estimar o fundo através das MESMAS aberturas de céu que serão
         # utilizadas na redução. O teste anterior subtraía a mediana global de
         # pixels, inconsistente com a etapa científica seguinte.
-        sky = selecionar_ceu(img, r, candidates, obj, minimo=3, desejado=30)
+        # Procurar em TODAS as regioes candidatas da imagem de referencia.
+        # Antes eram escolhidas apenas 30 e a validacao contra os outros FITS
+        # frequentemente deixava menos de 3, mesmo havendo ceu livre no campo.
+        # A selecao final (ate 30) acontece SO DEPOIS da validacao conjunta.
+        sky_candidatas = selecionar_ceu(img, r, candidates, obj,
+                                       minimo=3, desejado=10000)
         sky_validas=[]
-        for sx,sy in sky:
+        area=np.pi*r*r
+        # No modo movel, evitar tambem o objeto em cada exposicao.
+        pos_objetos = list(posicoes.values()) if movel else [obj]
+        for sx,sy in sky_candidatas:
+            if any((sx-ox)**2+(sy-oy)**2 < (3*r)**2
+                   for ox,oy in pos_objetos):
+                continue
             livre=True
             for _,a,med,sig,_,_ in series:
-                area=np.pi*r*r
                 if abs(medir_fluxo(a,sx,sy,r)-area*med)>3*max(1.,sig)*np.sqrt(area):
                     livre=False
                     break
             if livre:
                 sky_validas.append((float(sx),float(sy)))
-        sky=sky_validas
-        if len(sky)<3:
-            return jsonify(erro=f'Apenas {len(sky)} regiões de céu válidas; são necessárias pelo menos 3 para estimar o fundo.'),400
+        if len(sky_validas)<3:
+            return jsonify(erro=(f'Apenas {len(sky_validas)} regiões de céu válidas '
+                                  'em todas as imagens; são necessárias pelo menos 3 '
+                                  'para estimar o fundo. Confira alinhamento, '
+                                  'fundo e fontes contaminantes.')),400
+        indices = np.linspace(0,len(sky_validas)-1,
+                              min(30,len(sky_validas)),dtype=int)
+        sky=[sky_validas[int(i)] for i in indices]
         sky_per_band={}
         for bandkey,a,med,sig,gain,sat in series:
             sky_per_band[bandkey]=float(np.median([medir_fluxo(a,x,y,r) for x,y in sky]))
