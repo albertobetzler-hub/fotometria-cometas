@@ -202,13 +202,13 @@ def _filtrar_sinal_dinamico(grouped, s_v, alinhadas, valid):
         # Referências não positivas já deveriam ter sido removidas antes.
         return todas, False
     logq = np.log(menor)
-    centro = float(np.median(logq))
-    sigma_robusta = float(1.4826*np.median(np.abs(logq-centro)))
-    if not np.isfinite(sigma_robusta) or sigma_robusta <= 1e-10:
+    q1, q3 = np.quantile(logq, [.25, .75])
+    iqr = float(q3 - q1)
+    if not np.isfinite(iqr) or iqr <= 1e-10:
         return todas, False
-    # Limiar adaptativo: ruído da imagem e distribuição observada de sinal.
-    # Um MAD abaixo da mediana é uma regra pré-definida; não otimiza cores.
-    escolhidas = logq >= (centro - sigma_robusta)
+    # Regra robusta de Tukey no log do sinal relativo ao céu: rejeita só a
+    # cauda inferior *atípica*; não procura um mínimo de dispersão a posteriori.
+    escolhidas = logq >= (q1 - 1.5*iqr)
     if np.all(escolhidas):
         return todas, False
     # A calibração exige variedade de cores: na falta dela, conservar a amostra.

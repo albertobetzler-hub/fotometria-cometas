@@ -245,14 +245,21 @@ def plotfits(dirname):
     contrast_onchange(cb_obj,tabs,im);
     '''))
 
-    # Somente o objeto recebe marcacao manual; src/sky sao sempre automaticos.
-    radio_group = RadioGroup(labels=['obj'], active=0)
+    # Selecionar o tipo de fonte luminosa: obj, src ou sky
+    radio_title = Paragraph(text='Escolha o tipo:')
+    LABELS = ['obj','src','sky']
+    radio_group = RadioGroup(labels=LABELS, active=0)
 
     # # Evento de mudança da tabela de table, para inserir table padrão nas colunas inalteradas
     source.js_on_change('change:data', CustomJS(args=dict(radio=radio_group, graficos=graficos), code='''
     source_onchange(cb_obj, radio, graficos);
     '''))
     
+    # Se a aba de destino ainda não tem referências manuais, copie automaticamente
+    # as marcações de uma aba previamente marcada, sem alterar o optocentro.
+    graficos.js_on_change('active', CustomJS(args=dict(source=source,graficos=graficos), code='''
+    copiar_ao_mudar_aba(source,graficos);
+    '''))
 
     # Muda o raio da abertura fotométrica
     spinner = Spinner(title="Raio", low=1, high=40, step=0.5, value=r, width=80)
@@ -275,35 +282,38 @@ def plotfits(dirname):
     '''))
 
     ganho_input = TextInput(title='Ganho e-/ADU (opcional, se não constar nos FITS)', placeholder='Ex.: 1.5')
-    # O usuário escolhe o comportamento mesmo com múltiplas exposições:
-    # fixo: um optocentro na referência compartilhado por toda a série alinhada;
-    # móvel: optocentro marcado separadamente em cada FITS.
-    movimento = Select(title='Comportamento do objeto',
-                       value='fixo',
-                       options=[('fixo','Fixo na imagem'),('movel','Móvel entre exposições')])
+    movimento = Select(title='Comportamento do objeto', value='fixo', options=[('fixo','Fixo na imagem'),('movel','Móvel entre exposições')])
 
-    reset = Button(label='Limpar marcações', button_type='default')
+    # o Botão de salvar irá enviar um json para o servidor que irá ler e fazer os procedimentos posteriores
+    text4 = Div(text='4. Salve a tabela de table clicando em salvar.')
+    salvar = Button(label='Salvar tabela', button_type="success")
+    salvar.js_on_click(CustomJS(args=dict(source=source), code='''
+    salvar_onclick(source);
+    '''))
+
+    reset = Button(label='Reiniciar', button_type='success')
     reset.js_on_click(CustomJS(args=dict(source=source,tabela=tabela), code='''
     reset_onclick(source,tabela);
     '''))
 
+    copiar = Button(label='Copiar estrelas e céu', button_type='success')
+    copiar.js_on_click(CustomJS(args=dict(source=source, ref=seletor, radio=radio_group, active=graficos), code='''
+    add_data(source,ref,radio,active,false);
+    '''))
+    
     auto = Button(label='Selecionar estrelas e céu automaticamente', button_type='primary')
-    auto.js_on_click(CustomJS(args=dict(source=source,ref=seletor,ganho=ganho_input,movimento=movimento), code='''
+    auto.js_on_click(CustomJS(args=dict(source=source,ref=seletor,ganho=ganho_input,movimento=movimento),code='''
     selecionar_automaticamente(source,ref,ganho,movimento);
     '''))
+
     reduzir = Button(label='Reduzir', button_type='primary')
-    reduzir.js_on_click(CustomJS(args=dict(source=source,base=request.url_root,dirname=dirname), code='''
-    salvar_e_reduzir(source,base,dirname,false);
-    '''))
-    diagnosticar = Button(label='Baixar diagnóstico', button_type='default')
-    diagnosticar.js_on_click(CustomJS(args=dict(source=source,base=request.url_root,dirname=dirname), code='''
-    salvar_e_reduzir(source,base,dirname,true);
+    reduzir.js_on_click(CustomJS(args=dict(source=source,base=request.url_root, dirname=dirname), code='''
+    salvar_e_reduzir(source,base,dirname);
     '''))
     print("URL: ", f"{request.url_root}reducao/{dirname}")
-    div, script = components(row(column(contrast,spinner,reset,auto, width=300),\
-        column(graficos, sizing_mode='scale_width'),\
-        column(text1,apikey_input,text2,seletor,text3,send_astrometry,ganho_input,movimento,
-               reduzir,diagnosticar, width=240)))
+    div, script = components(row(column(contrast,spinner,radio_title,radio_group, reset,copiar,auto,salvar, width=300),\
+        column(graficos, tabela, sizing_mode='scale_width'),\
+        column(text1,apikey_input,text2,seletor,text3,send_astrometry,ganho_input,movimento,text4, reduzir, width=200)))
 
     return render_template('plot.html', the_div=div, the_script=script,filename=dirdata['name'],bokeh=ver)
 
@@ -656,33 +666,19 @@ def selecionar_automaticamente():
                 return jsonify(erro='Ganho eletrônico precisa ser positivo.'),400
         objects=req.get('objetos',[])
         objs=[o for o in objects if o.get('tipo')=='obj']
-        # A imagem astrometrica de referencia nao precisa ser a primeira
-        # imagem na qual o observador clicou. Como os FITS sao alinhados,
-        # o primeiro clique serve como chute inicial no modo fixo.
-        movel = req.get('movimento') == 'movel'
-        if not objs:
-            return jsonify(erro='Marque o objeto antes de reduzir.'),400
-        if not movel and len(objs)!=1:
-            return jsonify(erro='No modo Fixo, marque o objeto uma única vez.'),400
         referencia_objs=[o for o in objs if o.get('banda')==origem]
-        inicial = referencia_objs[0] if referencia_objs else objs[0]
-        obj=(float(inicial['x']),float(inicial['y']))
-        if not np.isfinite(obj).all():
-            return jsonify(erro='Optocentro inicial inválido.'),400
-        # No modo movel, cada FITS recebe sua propria marcacao inicial.
-        posicoes = {}
+        if len(referencia_objs)!=1:
+            return jsonify(erro='Marque um único objeto na imagem de referência.'),400
+        obj=(float(referencia_objs[0]['x']),float(referencia_objs[0]['y']))
+        movel=req.get('movimento')=='movel'
+        posicoes={}
         if movel:
-            for fil in BANDAS:
-                for arquivo in dd.get(fil, []):
-                    chave = f'{fil}:{arquivo}'
-                    marca = [o for o in objs if o.get('banda') == chave]
-                    if len(marca) != 1:
-                        return jsonify(erro=(f'Marque um único optocentro do objeto em {arquivo} '
-                                              f'({fil}), independentemente das demais imagens.')), 400
-                    x, y = float(marca[0]['x']), float(marca[0]['y'])
-                    if not (np.isfinite(x) and np.isfinite(y)):
-                        return jsonify(erro=f'Optocentro inválido em {arquivo}.'), 400
-                    posicoes[chave] = (x, y)
+            # Para alvos móveis não copiar silenciosamente o centro entre épocas.
+            for indice,arquivo_v in enumerate(dd['fitsV']):
+                marca=[o for o in objs if o.get('banda')=='fitsV:'+arquivo_v]
+                if len(marca)!=1:
+                    return jsonify(erro=f'Objeto móvel: marque o optocentro na imagem V {indice+1} ({arquivo_v}).'),400
+                posicoes[indice]=(float(marca[0]['x']),float(marca[0]['y']))
         etapa = 'detecção de estrelas na referência'
         candidates, bg, noise = detectar_estrelas(img,r)
         if not candidates:
@@ -766,35 +762,20 @@ def selecionar_automaticamente():
         # Primeiro estimar o fundo através das MESMAS aberturas de céu que serão
         # utilizadas na redução. O teste anterior subtraía a mediana global de
         # pixels, inconsistente com a etapa científica seguinte.
-        # Procurar em TODAS as regioes candidatas da imagem de referencia.
-        # Antes eram escolhidas apenas 30 e a validacao contra os outros FITS
-        # frequentemente deixava menos de 3, mesmo havendo ceu livre no campo.
-        # A selecao final (ate 30) acontece SO DEPOIS da validacao conjunta.
-        sky_candidatas = selecionar_ceu(img, r, candidates, obj,
-                                       minimo=3, desejado=10000)
+        sky = selecionar_ceu(img, r, candidates, obj, minimo=3, desejado=30)
         sky_validas=[]
-        area=np.pi*r*r
-        # No modo movel, evitar tambem o objeto em cada exposicao.
-        pos_objetos = list(posicoes.values()) if movel else [obj]
-        for sx,sy in sky_candidatas:
-            if any((sx-ox)**2+(sy-oy)**2 < (3*r)**2
-                   for ox,oy in pos_objetos):
-                continue
+        for sx,sy in sky:
             livre=True
             for _,a,med,sig,_,_ in series:
+                area=np.pi*r*r
                 if abs(medir_fluxo(a,sx,sy,r)-area*med)>3*max(1.,sig)*np.sqrt(area):
                     livre=False
                     break
             if livre:
                 sky_validas.append((float(sx),float(sy)))
-        if len(sky_validas)<3:
-            return jsonify(erro=(f'Apenas {len(sky_validas)} regiões de céu válidas '
-                                  'em todas as imagens; são necessárias pelo menos 3 '
-                                  'para estimar o fundo. Confira alinhamento, '
-                                  'fundo e fontes contaminantes.')),400
-        indices = np.linspace(0,len(sky_validas)-1,
-                              min(30,len(sky_validas)),dtype=int)
-        sky=[sky_validas[int(i)] for i in indices]
+        sky=sky_validas
+        if len(sky)<3:
+            return jsonify(erro=f'Apenas {len(sky)} regiões de céu válidas; são necessárias pelo menos 3 para estimar o fundo.'),400
         sky_per_band={}
         for bandkey,a,med,sig,gain,sat in series:
             sky_per_band[bandkey]=float(np.median([medir_fluxo(a,x,y,r) for x,y in sky]))
@@ -869,10 +850,7 @@ def selecionar_automaticamente():
             filename=bandkey.split(':',1)[1]
             filtro=bandkey.split(':',1)[0]
             indice=dd[filtro].index(filename)
-            # O centroide e determinado para cada FITS, sem reaproveitar o
-            # centroide medido em outra exposicao.
-            inicial = posicoes[bandkey] if movel else obj
-            ox,oy = centralizar(a, bandkey, *inicial)
+            ox,oy=posicoes[indice] if movel else obj
             ora,odec=w.all_pix2world(float(ox),float(oy),0)
             ora=float(np.asarray(ora,dtype=float).item())
             odec=float(np.asarray(odec,dtype=float).item())
@@ -1017,36 +995,6 @@ def reducao(dirname):
             with open(diagnostico,encoding='utf-8') as diagnostico_file:
                 info = json.load(diagnostico_file)
             resultado['Selecao'] = pd.DataFrame([{'criterio':key,'quantidade':value} for key,value in info.items()])
-        # Diagnóstico opcional e separado. Não altera as equações, as máscaras,
-        # os coeficientes nem o Excel simplificado entregue por padrão.
-        if request.args.get('diagnostico') == '1':
-            from io import BytesIO
-            from zipfile import ZipFile, ZIP_DEFLATED
-            saidas = BytesIO()
-            referencias = resultado['Referencias'].copy()
-            # Índice preservado da ordem de registro das estimativas por estrela.
-            referencias['indice_estrela'] = referencias.groupby('exposicao').cumcount() + 1
-            estimativas = resultado['Estimativas'].pivot_table(
-                index=['exposicao','indice_estrela'],
-                columns='grandeza', values='estimativa_mag', aggfunc='first'
-            ).reset_index()
-            referencias = referencias.merge(
-                estimativas, how='left', on=['exposicao','indice_estrela'],
-                suffixes=('', '_objeto')
-            )
-            with ZipFile(saidas, 'w', ZIP_DEFLATED) as arquivo_zip:
-                for nome, quadro in (
-                    ('01_referencias_e_estimativas.csv', referencias),
-                    ('02_coeficientes.csv', resultado['Coeficientes']),
-                    ('03_residuos.csv', resultado['Residuos']),
-                    ('04_resumo.csv', resultado['Resumo']),
-                    ('05_medicoes.csv', resultado['Medicoes']),
-                    ('06_alertas.csv', resultado['Alertas']),
-                ):
-                    arquivo_zip.writestr(nome, quadro.to_csv(index=False).encode('utf-8-sig'))
-            saidas.seek(0)
-            return send_file(saidas, mimetype='application/zip', as_attachment=True,
-                             download_name='diagnostico_fotometria.zip')
         # Arquivo de entrega: somente JD, V, B-V, V-R e dispersões.
         # As tabelas diagnósticas continuam calculadas internamente.
         from astropy.time import Time

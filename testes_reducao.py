@@ -67,14 +67,14 @@ class TesteReducao(unittest.TestCase):
         actual=processar(shuffled,d)['Resumo'].sort_values('grandeza').reset_index(drop=True)
         np.testing.assert_allclose(ref['media'],actual['media'],rtol=1e-6,atol=1e-6)
 
-    def test_menos_de_12_referencias(self):
+    def test_menos_de_12_referencias_permitido(self):
         table,d=self.dados('BV')
         # Mantém só 11 estrelas nas duas bandas.
         src=table[table.tipo=='src']
         remove=src.groupby('banda',sort=False).tail(9).index
         table=table.drop(remove)
-        with self.assertRaisesRegex(ValueError,'12 estrelas'):
-            processar(table,d)
+        out=processar(table,d)
+        self.assertEqual(out['Resumo']['n'].iloc[0],11)
 
     def test_limite_12_aceito(self):
         table,d=self.dados('VR')
@@ -89,13 +89,32 @@ class TesteReducao(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'número de imagens diferente'):
             processar(table,d)
 
-    def test_limite_cor_e_minimo(self):
+    def test_filtro_cor_com_amostra_11(self):
         table,d=self.dados('BV')
         # Tornar 9 referências inválidas pelo índice J-K.
         bad=(table.tipo=='src') & (table.x<10+9*15)
         table.loc[bad,'k']=table.loc[bad,'j']+0.3
-        with self.assertRaisesRegex(ValueError,'12 estrelas'):
-            processar(table,d)
+        out=processar(table,d)
+        self.assertEqual(out['Resumo']['n'].iloc[0],11)
+
+    def test_rejeicao_discrepantes_sem_alterar_ceu(self):
+        table,d=self.dados('BVR')
+        # Forçar duas estrelas muito discrepantes, preservando fluxo positivo.
+        ident=(table.tipo=='src') & table.x.isin([10+5*15, 10+12*15])
+        table.loc[ident & table.banda.eq('fitsB:b.fit'),'flux'] *= 10.0
+        out=processar(table,d)
+        self.assertLess(out['Resumo']['n'].max(),20)
+        self.assertGreaterEqual(out['Resumo']['n'].min(),8)
+        self.assertEqual(set(out['Coeficientes'].coeficiente), {'Tvr','Tv','Tbv'})
+        self.assertEqual(out['DiagnosticoCeu']['n_regioes'].tolist(),[30,30,30])
+        self.assertTrue(np.isfinite(out['Resumo']['media']).all())
+
+    def test_diagnostico_ceu_nao_muda_fluxo(self):
+        table,d=self.dados('VR')
+        out=processar(table,d)
+        self.assertEqual(len(out['DiagnosticoCeu']),2)
+        med=out['Medicoes'].loc[out['Medicoes'].tipo=='sky', 'ceu_mediano']
+        self.assertTrue(np.isfinite(med).all())
 
     def test_sem_v(self):
         table,d=self.dados('BVR')
