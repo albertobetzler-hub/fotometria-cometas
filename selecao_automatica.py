@@ -1,7 +1,7 @@
 """Seleção semiautomática, independente da interface.
 
-SNR depende de ganho (e-/ADU); a ausência de ganho é sinalizada e não
-é silenciosamente interpretada como um ganho físico conhecido.
+Sem ganho, o SNR é estimado apenas a partir do ruído de céu. Essa
+estimativa é otimista e não representa uma incerteza completa.
 """
 import numpy as np
 from astropy.stats import sigma_clipped_stats
@@ -87,22 +87,36 @@ def selecionar_ceu(img, r, fontes, objeto, minimo=20, desejado=30):
     return [locations[int(i)] for i in ids]
 
 
-def snr_aproximado(flux_liquido, npix, sigma_ceu, ganho, ruido_leitura=0):
-    """Propaga ruído de fótons e fundo em unidades ADU; estimativa conservadora.
+def snr_aproximado(flux_liquido, npix, sigma_ceu, ganho=None, ruido_leitura=0):
+    """SNR baseado no ruído de céu (sem ganho), ou incluindo Poisson com ganho.
 
-    sigma_ceu é o desvio padrão por pixel do fundo e ganho em e-/ADU.
+    Sem ganho, SNR_ceu = F / (sigma_ceu * sqrt(Npix)). É uma aproximação
+    *otimista* para objetos brilhantes: omite shot noise do objeto e erro
+    de estimativa do céu. Não é uma incerteza fotométrica completa.
+    Com ganho, var(ADU) ~= F/ganho + Npix*sigma_ceu**2.
     """
-    flux_liquido, npix, sigma_ceu, ganho = (
-        float(flux_liquido), float(npix), float(sigma_ceu), float(ganho))
-    if not np.isfinite([flux_liquido, npix, sigma_ceu, ganho]).all():
-        raise ValueError('Parâmetro não numérico ou não finito no cálculo do SNR.')
-    if ganho<=0:
-        raise ValueError('Ganho eletrônico não disponível; não é possível aplicar SNR>=30.')
+    try:
+        flux_liquido = float(flux_liquido)
+        npix = float(npix)
+        sigma_ceu = float(sigma_ceu)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise ValueError('Fluxo, área e dispersão do céu precisam ser numéricos.') from exc
+    if not (np.isfinite(flux_liquido) and np.isfinite(npix) and np.isfinite(sigma_ceu)):
+        raise ValueError('Fluxo, área e dispersão do céu precisam ser finitos.')
+    if npix <= 0 or sigma_ceu <= 0:
+        raise ValueError('Área ou dispersão do céu inválida para o SNR.')
     if flux_liquido <= 0:
         return 0.0
-    var = flux_liquido/ganho + npix*sigma_ceu**2
-    # Se o desvio do céu já inclui ruído de leitura, não somar em duplicidade.
-    return float(flux_liquido/np.sqrt(var)) if var>0 else 0.
+    var = npix * sigma_ceu**2
+    if ganho is not None and str(ganho).strip() != '':
+        try:
+            ganho = float(ganho)
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise ValueError('Ganho informado não é numérico.') from exc
+        if not np.isfinite(ganho) or ganho <= 0:
+            raise ValueError('Ganho informado deve ser positivo.')
+        var += flux_liquido / ganho
+    return float(flux_liquido / np.sqrt(var))
 
 
 def selecionar_equilibradas(candidatos, minimo=MIN_ESTRELAS, alvo=ALVO_ESTRELAS):
@@ -129,4 +143,5 @@ def selecionar_equilibradas(candidatos, minimo=MIN_ESTRELAS, alvo=ALVO_ESTRELAS)
     if np.ptp([c['jk'] for c in chosen])<0.2:
         raise ValueError('Estrelas muito concentradas em J-K (amplitude < 0,20 mag).')
     return chosen
+
 
