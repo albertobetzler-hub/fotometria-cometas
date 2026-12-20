@@ -564,6 +564,7 @@ def selecionar_automaticamente():
             return jsonify(erro='Imagem de referência inválida.'),400
         r=float(session.get('r',dd['r']))
         img,hdr=fits.getdata(os.path.join(pasta,nome),header=True)
+        img=np.asarray(img,dtype=np.float64)
         w=WCS(fits.getheader(session['wcs']))
         if not w.has_celestial:
             return jsonify(erro='Primeiro obtenha a solução WCS com sua chave Astrometry.net.'),400
@@ -632,6 +633,7 @@ def selecionar_automaticamente():
             for filename in names[fil]:
                 bandkey=f'{fil}:{filename}'
                 a, head=fits.getdata(os.path.join(pasta,filename),header=True)
+                a=np.asarray(a,dtype=np.float64)
                 if a.shape!=img.shape:
                     return jsonify(erro=f'{filename}: dimensões diferentes da referência.'),400
                 gain=head.get('GAIN',head.get('EGAIN'))
@@ -675,9 +677,12 @@ def selecionar_automaticamente():
                 etapa=f'fotometria/SNR: candidata {num_candidato}, imagem {bandkey}'
                 if sat is not None and np.max(a[max(0,int(y)-1):int(y)+2,max(0,int(x)-1):int(x)+2]) >= sat:
                     valid=False;break
+                # Separar explicitamente fotometria e SNR no diagnóstico.
+                etapa=f'fluxo: candidata {num_candidato}, imagem {bandkey}'
                 flux=medir_fluxo(a,x,y,r)
-                net=flux - np.pi*r*r*med
-                snr=snr_aproximado(net,np.pi*r*r,sig,gain)
+                etapa=f'SNR: candidata {num_candidato}, imagem {bandkey}'
+                net=float(flux) - float(np.pi*r*r)*float(med)
+                snr=snr_aproximado(net,float(np.pi*r*r),float(sig),float(gain))
                 if snr<30: valid=False;break
                 measurements[bandkey]=flux
                 snrs.append(snr)
@@ -844,5 +849,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 
