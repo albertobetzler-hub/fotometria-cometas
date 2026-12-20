@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <title>Redução de dados fotométricos</title>
+    <link rel="shortcut icon" href="{{ url_for('static', filename='favicon.ico') }}">
+
+    <meta property="og:image" content="{{ url_for('static', filename='icons/BlackWomanFistUp.jpg') }}">
+    
+
+  </head>
+  <body>
+    <h1>Redução fotométrica de cometas — versão experimental</h1><p>Imagens FITS BVR, BV ou VR já alinhadas e recortadas. Selecione o cometa, as estrelas de comparação e múltiplas regiões de céu. O resultado será baixado em Excel.</p>
+    <form method="POST" action="" enctype="multipart/form-data">
+      <label for="refname">Nome para referenciar a análise:</label><br>
+      <input type="text" id="refname" name="refname">
+      <p>Escolha os arquivos .fits ou .fit<br>
+        <b>B:</b> <input type="file" name="fitsB" multiple>
+        <b>V:</b> <input type="file" name="fitsV" multiple>
+        <b>R:</b> <input type="file" name="fitsR" multiple></p>
+        <p>Digite o arquivo de referência com cabeçalho WCS:<br>
+          <input type="text" id="fileref" name="fileref" placeholder="Vazio: usa primeira imagem V"></p>
+      <p><input type="submit" value="Iniciar"></p>
+    </form>
+  </body>
+</html>
