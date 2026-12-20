@@ -568,9 +568,15 @@ def selecionar_automaticamente():
         w=WCS(fits.getheader(session['wcs']))
         if not w.has_celestial:
             return jsonify(erro='Primeiro obtenha a solução WCS com sua chave Astrometry.net.'),400
+        # A caixa de ganho é opcional na interface: campo vazio não é 0 nem string válida.
         ganho_manual=req.get('ganho_manual')
-        if ganho_manual is not None and ganho_manual!='':
-            ganho_manual=float(ganho_manual)
+        if ganho_manual is None or str(ganho_manual).strip() == '':
+            ganho_manual=None
+        else:
+            try:
+                ganho_manual=float(ganho_manual)
+            except (ValueError,TypeError):
+                return jsonify(erro='Ganho eletrônico inválido; informe um número positivo em e-/ADU.'),400
             if not np.isfinite(ganho_manual) or ganho_manual<=0:
                 return jsonify(erro='Ganho eletrônico precisa ser positivo.'),400
         objects=req.get('objetos',[])
@@ -642,8 +648,15 @@ def selecionar_automaticamente():
                     if not np.isfinite(gain) or gain<=0: gain=None
                 except (ValueError,TypeError): gain=None
                 if gain is None: gain=ganho_manual
-                if gain is None:
-                    return jsonify(erro=f'{filename}: informe o ganho (e-/ADU) ou inclua GAIN no FITS para avaliar SNR >= 30.'),400
+                # O ganho permanece None quando ausente; o SNR será estimado
+                # a partir da dispersão do céu, sem supor ganho eletrônico.
+                if gain is not None:
+                    try:
+                        gain=float(gain)
+                    except (TypeError, ValueError):
+                        return jsonify(erro=f'{filename}: ganho (e-/ADU) inválido.'),400
+                    if not np.isfinite(gain) or gain <= 0:
+                        return jsonify(erro=f'{filename}: ganho (e-/ADU) inválido.'),400
                 _,med,sig=sigma_clipped_stats(a,sigma=3)
                 sat=head.get('SATURATE',head.get('SATLEVEL',head.get('MAXLIN')))
                 try: sat=float(sat) if sat is not None else None
@@ -682,7 +695,7 @@ def selecionar_automaticamente():
                 flux=medir_fluxo(a,x,y,r)
                 etapa=f'SNR: candidata {num_candidato}, imagem {bandkey}'
                 net=float(flux) - float(np.pi*r*r)*float(med)
-                snr=snr_aproximado(net,float(np.pi*r*r),float(sig),float(gain))
+                snr=snr_aproximado(net,float(np.pi*r*r),float(sig),gain)
                 if snr<30: valid=False;break
                 measurements[bandkey]=flux
                 snrs.append(snr)
@@ -719,7 +732,12 @@ def selecionar_automaticamente():
                 rows.append(dict(banda=bandkey,tipo='src',x=c['x'],y=c['y'],ra=c['ra'],dec=c['dec'],j=c['j'],k=c['k'],flux=c['fluxes'][bandkey],colors='yellow',sid=f'src{i+1}'))
             for i,(x,y) in enumerate(sky):
                 rows.append(dict(banda=bandkey,tipo='sky',x=x,y=y,ra=None,dec=None,j=None,k=None,flux=medir_fluxo(a,x,y,r),colors='blue',sid=f'sky{i+1}'))
-        return jsonify(linhas=rows,estrelas=len(selected),ceu=len(sky),imagens=len(series))
+        return jsonify(linhas=rows,estrelas=len(selected),ceu=len(sky),imagens=len(series),
+                       snr_metodo=('estimativa por ruído de céu (otimista; sem Poisson da fonte)'
+                                    if any(item[4] is None for item in series)
+                                    else 'céu + Poisson da fonte (ganho conhecido)'),
+                       aviso_snr=('SNR sem ganho é aproximação otimista; não equivale a incerteza fotométrica completa.'
+                                  if any(item[4] is None for item in series) else ''))
     except (ValueError,KeyError,TypeError,IndexError,OSError) as exc:
         app.logger.exception('Falha na seleção automática durante: %s', etapa)
         return jsonify(erro=f'{etapa}: {str(exc)}'),400
@@ -849,6 +867,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 
 
