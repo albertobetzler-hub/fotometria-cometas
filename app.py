@@ -255,6 +255,12 @@ def plotfits(dirname):
     source_onchange(cb_obj, radio, graficos);
     '''))
     
+    # Se a aba de destino ainda não tem referências manuais, copie automaticamente
+    # as marcações de uma aba previamente marcada, sem alterar o optocentro.
+    graficos.js_on_change('active', CustomJS(args=dict(source=source,graficos=graficos), code='''
+    copiar_ao_mudar_aba(source,graficos);
+    '''))
+
     # Muda o raio da abertura fotométrica
     spinner = Spinner(title="Raio", low=1, high=40, step=0.5, value=r, width=80)
     spinner.js_on_change('value', CustomJS(args=dict(source=source, tabs=graficos.tabs), code='''
@@ -290,9 +296,9 @@ def plotfits(dirname):
     reset_onclick(source,tabela);
     '''))
 
-    copiar = Button(label='Copiar coordenadas', button_type='success')
+    copiar = Button(label='Copiar estrelas e céu', button_type='success')
     copiar.js_on_click(CustomJS(args=dict(source=source, ref=seletor, radio=radio_group, active=graficos), code='''
-    add_data(source,ref,radio,active);
+    add_data(source,ref,radio,active,false);
     '''))
     
     auto = Button(label='Selecionar estrelas e céu automaticamente', button_type='primary')
@@ -310,6 +316,81 @@ def plotfits(dirname):
         column(text1,apikey_input,text2,seletor,text3,send_astrometry,ganho_input,movimento,text4, reduzir, width=200)))
 
     return render_template('plot.html', the_div=div, the_script=script,filename=dirdata['name'],bokeh=ver)
+
+
+@app.route('/copiar_marcacoes', methods=['POST'])
+def copiar_marcacoes():
+    """Replica estrelas e céu de uma imagem marcada para as demais FITS alinhadas.
+
+    A referência fotométrica é independente da imagem usada na solução WCS.
+    Para estrelas, as posições iniciais são refinadas por centroide local na
+    imagem de destino; para céu, a região permanece exatamente na mesma posição.
+    Os objetos-alvo já marcados são preservados, sem deslocamento automático.
+    """
+    try:
+        req = request.get_json(silent=True) or {}
+        dados = req.get('linhas')
+        origem = req.get('origem')
+        if not isinstance(dados, list) or not isinstance(origem, str):
+            return jsonify(erro='Selecione uma imagem com estrelas e céu marcados.'), 400
+        with open(os.path.join(session['pathname'], 'data.json'), encoding='utf-8') as handle:
+            metadata = json.load(handle)
+        validas = [f'{b}:{fname}' for b in BANDAS for fname in metadata.get(b, [])]
+        if origem not in validas:
+            return jsonify(erro='A imagem de referência não pertence à sessão atual.'), 400
+        existentes = [d for d in dados if isinstance(d, dict) and d.get('banda') == origem
+                      and d.get('tipo') in ('src', 'sky')]
+        estrelas = [d for d in existentes if d['tipo'] == 'src']
+        ceu = [d for d in existentes if d['tipo'] == 'sky']
+        if not estrelas or not ceu:
+            return jsonify(erro='Marque pelo menos uma estrela (src) e uma região de céu (sky) na imagem de referência.'), 400
+        raio = float(req.get('raio', session.get('r', 8)))
+        if not np.isfinite(raio) or not 1 <= raio <= 40:
+            return jsonify(erro='Raio de abertura inválido.'), 400
+        imagens = req.get('destinos')
+        destinos = [b for b in validas if b != origem] if imagens is None else [b for b in imagens if b in validas and b != origem]
+        if not destinos:
+            return jsonify(erro='Não há outras imagens para receber as marcações.'), 400
+        novos = []
+        for banda in destinos:
+            nome = banda.split(':', 1)[1]
+            imagem = np.asarray(fits.getdata(os.path.join(session['pathname'], nome)), dtype=np.float64)
+            if imagem.ndim != 2:
+                return jsonify(erro=f'{nome}: FITS não contém imagem bidimensional.'), 400
+            altura, largura = imagem.shape
+            for idx, marcado in enumerate(existentes):
+                try:
+                    x = float(marcado['x']); y = float(marcado['y'])
+                    if not (np.isfinite(x) and np.isfinite(y)):
+                        raise ValueError('coordenadas não finitas')
+                    if marcado['tipo'] == 'src':
+                        xref, yref = x, y
+                        x, y = centralizar(imagem, banda, x, y)
+                        # Caso a busca local não seja confiável, preservar a posição inicial.
+                        if not np.isfinite(x) or not np.isfinite(y) or np.hypot(x-xref,y-yref) > 5:
+                            x, y = xref, yref
+                    if not (raio <= x < largura-raio and raio <= y < altura-raio):
+                        continue  # região não utilizável nesta banda; não bloquear as demais
+                    valor = aperture_photometry(imagem, CircularAperture((x,y), raio))['aperture_sum'][0]
+                    fluxo = float(valor)
+                    if not np.isfinite(fluxo):
+                        raise ValueError('fluxo não finito')
+                except (ValueError, TypeError, KeyError, IndexError) as erro:
+                    app.logger.warning('Região %s ignorada na imagem %s: %s',idx+1,nome,erro)
+                    continue
+                copia = dict(marcado)
+                copia.update(x=float(x), y=float(y), fluxo_original=fluxo, flux=fluxo,
+                             banda=banda, tipo=marcado['tipo'],
+                             colors=('yellow' if marcado['tipo']=='src' else 'blue'))
+                if not copia.get('sid') or str(copia['sid']) in ('na','None','nan'):
+                    copia['sid'] = f'manual_{marcado["tipo"]}_{idx+1}'
+                copia.pop('fluxo_original', None)
+                novos.append(copia)
+        return jsonify(linhas=novos, origem=origem, destinos=destinos,
+                       estrelas=len(estrelas), ceu=len(ceu))
+    except Exception:
+        app.logger.exception('Falha em copiar_marcacoes')
+        return jsonify(erro='Falha interna na cópia: consulte os logs do Render.'), 500
 
 
 @app.route('/fluxes', methods=['POST'])
@@ -664,6 +745,7 @@ def selecionar_automaticamente():
                 series.append((bandkey,a,float(med),float(sig),gain,sat))
         etapa = 'associação astrométrica e cálculo de SNR das estrelas'
         candidates0=[]
+        n_candidatas=len(candidates)
         used_catalog=set()
         used_xy=[]
         for num_candidato,candidate in enumerate(candidates,1):
@@ -682,31 +764,29 @@ def selecionar_automaticamente():
             ix=int(indices_cat[matched])
             if ix in used_catalog:continue
             j,k=float(j_cat[ix]),float(k_cat[ix])
-            # Verifica saturação por cabeçalho quando disponível.
+            # A seleção de estrelas usa apenas o intervalo J-K solicitado.
+            # A validade matemática do fluxo permanece obrigatória: sem fluxo
+            # líquido positivo em cada banda não há magnitude instrumental.
             measurements={}
-            snrs=[]
             valid=True
             for bandkey,a,med,sig,gain,sat in series:
-                etapa=f'fotometria/SNR: candidata {num_candidato}, imagem {bandkey}'
-                if sat is not None and np.max(a[max(0,int(y)-1):int(y)+2,max(0,int(x)-1):int(x)+2]) >= sat:
-                    valid=False;break
-                # Separar explicitamente fotometria e SNR no diagnóstico.
                 etapa=f'fluxo: candidata {num_candidato}, imagem {bandkey}'
-                flux=medir_fluxo(a,x,y,r)
-                etapa=f'SNR: candidata {num_candidato}, imagem {bandkey}'
-                net=float(flux) - float(np.pi*r*r)*float(med)
-                snr=snr_aproximado(net,float(np.pi*r*r),float(sig),gain)
-                if snr<30: valid=False;break
+                try:
+                    flux=float(medir_fluxo(a,x,y,r))
+                    net=flux - float(np.pi*r*r)*float(med)
+                except (ValueError, TypeError, OverflowError):
+                    valid=False;break
+                if not (np.isfinite(flux) and np.isfinite(net) and net>0):
+                    valid=False;break
                 measurements[bandkey]=flux
-                snrs.append(snr)
             if not valid:continue
             used_catalog.add(ix)
             used_xy.append((x,y))
-            candidates0.append(dict(x=x,y=y,ra=ra,dec=dec,j=j,k=k,snr=min(snrs),fluxes=measurements))
-        etapa = 'seleção equilibrada de estrelas válidas'
+            candidates0.append(dict(x=x,y=y,ra=ra,dec=dec,j=j,k=k,peak=candidate.get("peak",0.),fluxes=measurements))
+        etapa = 'seleção de todas as estrelas válidas por J-K'
         selected=selecionar_equilibradas(candidates0)
         etapa = 'seleção das regiões de céu'
-        sky=selecionar_ceu(img,r,candidates,obj)
+        sky=selecionar_ceu(img,r,candidates,obj,minimo=3,desejado=30)
         # Evitar regiões contaminadas em qualquer banda, não apenas na referência.
         sky_validas=[]
         for x,y in sky:
@@ -717,8 +797,8 @@ def selecionar_automaticamente():
                     livre=False;break
             if livre:sky_validas.append((x,y))
         sky=sky_validas
-        if len(sky)<12:
-            return jsonify(erro=f'Apenas {len(sky)} regiões de céu válidas em todas as bandas; são necessárias pelo menos 12.'),400
+        if len(sky)<3:
+            return jsonify(erro=f'Apenas {len(sky)} regiões de céu válidas; são necessárias pelo menos 3 para estimar o fundo.'),400
         etapa = 'montagem das medições para a tabela'
         rows=[]
         for bandkey,a,med,sig,gain,sat in series:
@@ -732,7 +812,11 @@ def selecionar_automaticamente():
                 rows.append(dict(banda=bandkey,tipo='src',x=c['x'],y=c['y'],ra=c['ra'],dec=c['dec'],j=c['j'],k=c['k'],flux=c['fluxes'][bandkey],colors='yellow',sid=f'src{i+1}'))
             for i,(x,y) in enumerate(sky):
                 rows.append(dict(banda=bandkey,tipo='sky',x=x,y=y,ra=None,dec=None,j=None,k=None,flux=medir_fluxo(a,x,y,r),colors='blue',sid=f'sky{i+1}'))
-        return jsonify(linhas=rows,estrelas=len(selected),ceu=len(sky),imagens=len(series),
+        avisos=[]
+        if len(sky)<12: avisos.append(f'Apenas {len(sky)} regiões de céu; a dispersão do fundo pode ser pouco representativa.')
+        if len(selected)<8: avisos.append(f'Apenas {len(selected)} estrelas válidas; confira a estabilidade dos coeficientes.')
+        if len(selected) and np.ptp([c['j']-c['k'] for c in selected])<0.2: avisos.append('Intervalo J-K estreito; ajuste de cor pode ser instável.')
+        return jsonify(linhas=rows,estrelas=len(selected),ceu=len(sky),imagens=len(series),avisos=avisos,
                        snr_metodo=('estimativa por ruído de céu (otimista; sem Poisson da fonte)'
                                     if any(item[4] is None for item in series)
                                     else 'céu + Poisson da fonte (ganho conhecido)'),
@@ -867,7 +951,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
-
-

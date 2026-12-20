@@ -20,31 +20,46 @@ def _medidas_banda(table, band, filename):
         raise ValueError(f'{band}:{filename}: são necessárias ao menos 3 amostras do céu.')
     med = float(np.median(sky))
     subset['flux_liquido'] = pd.to_numeric(subset.flux, errors='coerce') - med
-    objs = subset.tipo.isin(['src', 'obj'])
-    if (subset.loc[objs, 'flux_liquido'] <= 0).any() or subset.loc[objs, 'flux_liquido'].isna().any():
-        raise ValueError(f'{band}:{filename}: fluxo líquido não positivo/indefinido em estrela ou objeto.')
-    subset.loc[objs, 'm_inst'] = -2.5 * np.log10(subset.loc[objs, 'flux_liquido'].astype(float))
+    # Fonte ruim não invalida toda a exposição. Apenas o objeto precisa de fluxo válido.
+    target = subset.loc[subset.tipo == 'obj', 'flux_liquido']
+    if len(target) != 1 or not np.isfinite(target.iloc[0]) or target.iloc[0] <= 0:
+        raise ValueError(f'{band}:{filename}: objeto sem fluxo líquido positivo, ou múltiplos objetos.')
+    good = subset['flux_liquido'].gt(0) & np.isfinite(subset['flux_liquido'])
+    subset['m_inst'] = np.nan
+    subset.loc[good, 'm_inst'] = -2.5*np.log10(subset.loc[good,'flux_liquido'].astype(float))
     subset['ceu_mediano'] = med
     subset['ceu_dp_amostral'] = float(np.std(sky, ddof=1))
     subset['n_ceu'] = int(len(sky))
     return subset
 
 
-def _associar(base, outras, banda, tolerancia=2.0):
-    """Associa fontes em imagens alinhadas via coordenadas; rejeita ambiguidades."""
-    base = base.reset_index(drop=True)
-    outras = outras.reset_index(drop=True)
-    if len(base) != len(outras):
-        raise ValueError(f'{banda}: números de fontes diferentes entre filtros ({len(base)} x {len(outras)}).')
-    if not len(base):
-        return base
-    a = base[['x', 'y']].to_numpy(float)
-    b = outras[['x', 'y']].to_numpy(float)
-    distances = np.sqrt(((a[:, None, :] - b[None, :, :]) ** 2).sum(axis=2))
-    matches = distances.argmin(axis=1)
-    if len(set(matches)) != len(matches) or np.any(distances[np.arange(len(matches)), matches] > tolerancia):
-        raise ValueError(f'{banda}: associação espacial ambígua; confira coordenadas e imagens alinhadas.')
-    return outras.iloc[matches].reset_index(drop=True)
+def _associar(base, outras, banda, tolerancia=5.0):
+    """Associa por ID quando disponível; senão por vizinhança, sem bloquear ausentes."""
+    base=base.reset_index(drop=True)
+    outras=outras.reset_index(drop=True)
+    if not len(base): return base.copy()
+    matches=[]; used=set()
+    has_sid=('sid' in base and 'sid' in outras and
+             base.sid.notna().all() and outras.sid.notna().all() and
+             base.sid.astype(str).is_unique and outras.sid.astype(str).is_unique)
+    if has_sid:
+        lookup={str(v):i for i,v in enumerate(outras.sid)}
+        matches=[lookup.get(str(v),None) for v in base.sid]
+    else:
+        a=base[['x','y']].to_numpy(float)
+        b=outras[['x','y']].to_numpy(float) if len(outras) else np.empty((0,2))
+        for xy in a:
+            if not len(b): matches.append(None);continue
+            d=np.sqrt(np.sum((b-xy)**2,axis=1))
+            indices=np.argsort(d)
+            idx=next((int(z) for z in indices if z not in used and d[z]<=tolerancia),None)
+            matches.append(idx)
+            if idx is not None: used.add(idx)
+    result=[]
+    for idx in matches:
+        if idx is None: result.append({col:np.nan for col in outras.columns})
+        else: result.append(outras.iloc[idx].to_dict())
+    return pd.DataFrame(result).reindex(columns=outras.columns).reset_index(drop=True)
 
 
 def _transformar_2mass(j, k):
@@ -116,6 +131,7 @@ def processar(table, datadir):
     coeficientes = []
     residuos = []
     resumo = []
+    alertas = []
     for i in range(n):
         names = {key: datadir[key][i] for key in BANDAS if datadir[key]}
         grouped = {key: _medidas_banda(table, key, filename) for key, filename in names.items()}
@@ -126,15 +142,23 @@ def processar(table, datadir):
         s_v_total = bv[bv.tipo == 'src'].reset_index(drop=True)
         s_v = s_v_total.copy()
         o_v = bv[bv.tipo == 'obj'].reset_index(drop=True)
-        if len(s_v) < 12 or len(o_v) != 1:
-            raise ValueError(f'Exposição {i+1}: exige >=12 estrelas de referência e exatamente 1 cometa por banda.')
+        if len(o_v) != 1:
+            raise ValueError(f'Exposição {i+1}: exige exatamente 1 objeto por banda.')
         # Filtragem uniforme das mesmas estrelas; evitar alteração de ordem.
         k = pd.to_numeric(s_v.k, errors='coerce').to_numpy(float)
         j = pd.to_numeric(s_v.j, errors='coerce').to_numpy(float)
-        valid = np.isfinite(j-k) & ((j-k) > -.1) & ((j-k) < 1.)
+        valid = np.isfinite(j) & np.isfinite(k) & ((j-k)>-.1) & ((j-k)<1.) & np.isfinite(s_v.m_inst.to_numpy(float))
+        # Identificar fontes equivalentes nas demais bandas antes de filtrar.
+        alinhadas={}
+        for band in ('fitsB','fitsR'):
+            if band in grouped:
+                alinhadas[band]=_associar(s_v_total,grouped[band][grouped[band].tipo=='src'],band)
+                valid &= np.isfinite(pd.to_numeric(alinhadas[band].m_inst, errors='coerce').to_numpy(float))
         s_v = s_v.loc[valid].reset_index(drop=True)
-        if len(s_v) < 12:
-            raise ValueError('Menos de 12 estrelas com J-K entre -0,1 e 1,0.')
+        if len(s_v)<4:
+            raise ValueError(f'Exposição {i+1}: apenas {len(s_v)} referências válidas; são necessárias pelo menos 4 para ajustar as transformações.')
+        if len(s_v)<8: alertas.append({'exposicao':i+1,'nivel':'Atenção','mensagem':f'Apenas {len(s_v)} estrelas utilizáveis; calibração potencialmente instável.'})
+        if len(s_v)<len(s_v_total): alertas.append({'exposicao':i+1,'nivel':'Informativo','mensagem':f'{len(s_v_total)-len(s_v)} referências excluídas por cor/fluxo/associação.'})
         std = _transformar_2mass(pd.to_numeric(s_v.j).reset_index(drop=True), pd.to_numeric(s_v.k).reset_index(drop=True))
         std['B'] = std['V'] + std['B-V']
         std['R'] = std['V'] - std['V-R']
@@ -142,8 +166,8 @@ def processar(table, datadir):
         o = {'fitsV': o_v}
         for band in ('fitsB', 'fitsR'):
             if band in grouped:
-                s[band] = _associar(s_v_total, grouped[band][grouped[band].tipo == 'src'], band).loc[valid].reset_index(drop=True)
-                o[band] = _associar(o_v, grouped[band][grouped[band].tipo == 'obj'], band)
+                s[band] = alinhadas[band].loc[valid].reset_index(drop=True)
+                o[band] = grouped[band][grouped[band].tipo=='obj'].reset_index(drop=True)
         v = s_v.m_inst.to_numpy(float)
         vo = float(o_v.m_inst.iloc[0])
         Vi = std['V'].to_numpy(float)
@@ -157,6 +181,10 @@ def processar(table, datadir):
             diagnostic.update({'exposicao':i+1, 'T':T, 'metodo':'regressao quantilica q=0.5',
                               'catalogo':'BVR estimado de 2MASS J,K'})
             coeficientes.append(diagnostic)
+            if diagnostic['dp_residuos_mag']>0.15:
+                alertas.append({'exposicao':i+1,'nivel':'Atenção','mensagem':f'{tag}: dispersão dos resíduos {diagnostic["dp_residuos_mag"]:.3f} mag (>0,15 mag).'})
+            if np.isfinite(diagnostic['dp_jackknife_inclinacao']) and abs(diagnostic['dp_jackknife_inclinacao'])>0.25*abs(diagnostic['inclinacao']):
+                alertas.append({'exposicao':i+1,'nivel':'Atenção','mensagem':f'{tag}: coeficiente sensível à exclusão de referências (jackknife).'})
             for xi, yi, ri in zip(xx,yy,residual):
                 residuos.append({'exposicao':i+1, 'coeficiente':tag, 'x':xi,'y':yi,'residuo':ri})
             return T
@@ -190,7 +218,8 @@ def processar(table, datadir):
             for star_idx, val in enumerate(col):
                 estimativas.append({'exposicao':i+1,'indice_estrela':star_idx+1, 'grandeza':indice,'estimativa_mag':float(val)})
             resumo.append({'exposicao':i+1,'grandeza':indice,**_stats(col)})
-    return {'Resumo':pd.DataFrame(resumo), 'Estimativas':pd.DataFrame(estimativas),
+    if not alertas: alertas.append({'exposicao':None,'nivel':'OK','mensagem':'Nenhum alerta automático de qualidade pelos critérios implementados.'})
+    return {'Alertas':pd.DataFrame(alertas), 'Resumo':pd.DataFrame(resumo), 'Estimativas':pd.DataFrame(estimativas),
             'Coeficientes':pd.DataFrame(coeficientes), 'Residuos':pd.DataFrame(residuos),
             'Referencias':pd.concat(referencias,ignore_index=True),
             'Medicoes':pd.concat(medidas,ignore_index=True)}

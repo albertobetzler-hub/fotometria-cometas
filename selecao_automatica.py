@@ -8,9 +8,6 @@ from astropy.stats import sigma_clipped_stats
 from photutils.detection import DAOStarFinder
 from photutils.aperture import CircularAperture, aperture_photometry
 
-MIN_ESTRELAS = 12
-ALVO_ESTRELAS = 20
-SNR_MINIMO = 30.0
 JK_MINIMO = -0.1
 JK_MAXIMO = 1.0
 
@@ -119,29 +116,25 @@ def snr_aproximado(flux_liquido, npix, sigma_ceu, ganho=None, ruido_leitura=0):
     return float(flux_liquido / np.sqrt(var))
 
 
-def selecionar_equilibradas(candidatos, minimo=MIN_ESTRELAS, alvo=ALVO_ESTRELAS):
-    """Equilibra J-K sem extrapolar a faixa ou reduzir qualidade."""
-    accepted = [dict(c) for c in candidatos if all(np.isfinite(float(c.get(k,np.nan))) for k in ('j','k','snr'))
-                and JK_MINIMO<float(c['j'])-float(c['k'])<JK_MAXIMO and float(c['snr'])>=SNR_MINIMO]
-    if len(accepted)<minimo:
-        raise ValueError(f'Apenas {len(accepted)} estrelas cumprem J-K e SNR; mínimo {minimo}.')
-    for c in accepted:
-        c['jk']=float(c['j'])-float(c['k'])
-    # Dividir cor em quintis da faixa permitida; selecionar a melhor SNR por faixa.
-    bins=np.linspace(JK_MINIMO,JK_MAXIMO,6)
-    groups=[[] for _ in range(5)]
-    for c in accepted:
-        index=min(4,int(np.searchsorted(bins,c['jk'],side='right')-1))
-        groups[index].append(c)
-    for g in groups:
-        g.sort(key=lambda c:-float(c['snr']))
-    chosen=[]
-    while len(chosen)<min(alvo,len(accepted)) and any(groups):
-        for group in groups:
-            if group and len(chosen)<min(alvo,len(accepted)):
-                chosen.append(group.pop(0))
-    if np.ptp([c['jk'] for c in chosen])<0.2:
-        raise ValueError('Estrelas muito concentradas em J-K (amplitude < 0,20 mag).')
-    return chosen
+def selecionar_equilibradas(candidatos, minimo=None, alvo=None):
+    """Mantém TODAS as fontes com J e K finitos e -0,1 < J-K < 1,0.
 
-
+    Não impõe SNR mínimo, balanço de cores, mínimo de 12 ou limite de 20.
+    Parâmetros `minimo` e `alvo` são aceitos apenas para compatibilidade.
+    Não inclui fontes sem fluxos medíveis: essa verificação ocorre na rota.
+    """
+    accepted = []
+    for candidato in candidatos:
+        try:
+            j, k = float(candidato['j']), float(candidato['k'])
+        except (KeyError, ValueError, TypeError, OverflowError):
+            continue
+        if np.isfinite(j) and np.isfinite(k) and JK_MINIMO < j-k < JK_MAXIMO:
+            item = dict(candidato)
+            item['j'], item['k'], item['jk'] = j, k, j-k
+            accepted.append(item)
+    if not accepted:
+        raise ValueError('Nenhuma estrela com J e K válidos em -0,1 < J-K < 1,0.')
+    # Ordem determinística (maior fluxo de pico quando disponível), SEM truncar.
+    accepted.sort(key=lambda c: -float(c.get('peak', 0.0)))
+    return accepted

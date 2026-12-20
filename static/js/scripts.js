@@ -371,48 +371,69 @@ function reset_onclick(source,tabela) {
 }
 
 
-const add_data = async (source, ref, radio, graficos) => {
-    const from = ref.value;
-    const to = graficos.tabs[graficos.active].title;
-    if(from === to) {window.alert('Selecione outra aba para copiar.');return;}
-    const src = source.data;
-    const labels = ['ra','dec','x','y','flux','j','k','tipo','banda','sid','colors'];
-    const rows=[];
-    const seen = new Set();
-    for(let i=0;i<src.x.length;i++) {
-        if(src.banda[i]===to) seen.add(String(src.sid[i]));
+// O WCS selecionado para a astrometria NÃO define a imagem de fotometria manual.
+// A referência é a aba que contém marcações do tipo src e sky.
+let copiaManualEmAndamento = false;
+function referenciaFotometrica(data, graficos) {
+    const frequencias = new Map();
+    for (const aba of graficos.tabs) frequencias.set(aba.title, {src:0,sky:0});
+    for(let i=0;i<data.x.length;i++) {
+        const f=frequencias.get(data.banda[i]);
+        if(f && (data.tipo[i]==='src' || data.tipo[i]==='sky')) f[data.tipo[i]]++;
     }
-    for(let i=0;i<src.x.length;i++) {
-        if(src.banda[i]!==from) continue;
-        const id = src.sid[i] === null || src.sid[i] === 'na' || src.sid[i] === undefined ?
-             `${src.tipo[i]}:${i}` : String(src.sid[i]);
-        if(seen.has(id)) continue;
-        seen.add(id);
-        const r={};
-        for(const k of labels) r[k]=src[k][i];
-        r.banda=to; r.sid=id; r.flux=0;
-        rows.push(r);
+    const candidatas=[...frequencias.entries()].filter(([,f])=>f.src>0 && f.sky>0);
+    candidatas.sort((a,b)=> (b[1].src+b[1].sky)-(a[1].src+a[1].sky));
+    return candidatas.length ? candidatas[0][0] : null;
+}
+
+async function add_data(source, ref, radio, graficos, somenteAbaVazia=false) {
+    if(copiaManualEmAndamento) return;
+    const dados=source.data;
+    const origem=referenciaFotometrica(dados,graficos);
+    if(!origem) {
+        if(!somenteAbaVazia) window.alert('Marque estrelas (src) e regiões de céu (sky) em uma mesma imagem.');
+        return;
     }
-    if(!rows.length){window.alert('Nenhuma coordenada nova a copiar.');return;}
+    const todas=graficos.tabs.map(t=>t.title).filter(t=>t!==origem);
+    let destinos=todas;
+    if(somenteAbaVazia) {
+        const atual=graficos.tabs[graficos.active].title;
+        if(atual===origem || dados.banda.some((b,i)=>b===atual && ['src','sky'].includes(dados.tipo[i]))) return;
+        destinos=[atual];
+    }
+    if(!destinos.length) return;
+    copiaManualEmAndamento=true;
     try {
-        // Recalcular fluxos no servidor na banda de destino antes de atualizar a interface.
-        const resp=await fetch(`${window.origin}/fluxes`,{
+        const linhas=dados.x.map((_,i)=>Object.fromEntries(Object.keys(dados).map(k=>[k,dados[k][i]])));
+        const resp=await fetch(`${window.origin}/copiar_marcacoes`,{
             method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},
-            body:JSON.stringify({r: graficos.tabs[graficos.active].child.renderers[1].glyph.radius,
-                x:rows.map(r=>r.x),y:rows.map(r=>r.y),flux:rows.map(r=>r.flux),banda:rows.map(r=>r.banda)})
+            body:JSON.stringify({origem,linhas,destinos,raio:graficos.tabs[0].child.renderers[1].glyph.radius})
         });
-        if(!resp.ok) throw new Error('Falha ao medir os fluxos na banda destino');
-        const measured=await resp.json();
-        for(let i=0;i<rows.length;i++) rows[i].flux=measured.flux[i];
-        const newdata={};
-        for(const k of labels) newdata[k]=src[k].slice().concat(rows.map(r=>r[k]));
+        const saida=await resp.json();
+        if(!resp.ok) throw new Error(saida.erro || 'Falha ao copiar marcações.');
+        const keys=['ra','dec','x','y','flux','j','k','tipo','banda','sid','colors'];
+        // Mantém objetos-alvo já identificados; refaz src e sky nas imagens de destino.
+        const preservar=linhas.filter(row=>!destinos.includes(row.banda) || !['src','sky'].includes(row.tipo));
+        const unidos=preservar.concat(saida.linhas);
+        const next={};
+        for(const k of keys) next[k]=unidos.map(row=>row[k] ?? null);
         carregamentoAutomatico=true;
-        source.data=newdata;
-        carregamentoAutomatico=false;
+        source.data=next;
         source.change.emit();
-        window.alert(`Copiados ${rows.length} pontos para ${to}.`);
-    } catch(e) {carregamentoAutomatico=false;window.alert(e.message);}
-};
+        carregamentoAutomatico=false;
+        N=next.x.length;
+        // Êxito: sem alerta modal durante a transferência.
+    } catch(e) {
+        carregamentoAutomatico=false;
+        window.alert(e.message);
+    } finally {
+        copiaManualEmAndamento=false;
+    }
+}
+
+function copiar_ao_mudar_aba(source,graficos) {
+    add_data(source,null,null,graficos,true);
+}
 
 
 function f(cb_obj,radio,source,r) {
@@ -438,7 +459,7 @@ async function selecionar_automaticamente(source, ref, ganho, movimento) {
         window.alert('Marque um único objeto na imagem de referência antes da seleção automática.');
         return;
     }
-    if(!window.confirm('Substituir as marcações existentes pelas seleções automáticas em todas as imagens?')) return;
+    // Seleção automática solicitada explicitamente: não pedir confirmação redundante.
     try {
         const response = await fetch(`${window.origin}/selecionar_automaticamente`,{
             method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},
@@ -453,7 +474,7 @@ async function selecionar_automaticamente(source, ref, ganho, movimento) {
         source.data = converted;
         carregamentoAutomatico = false;
         source.change.emit();
-        window.alert(`${output.estrelas} estrelas e ${output.ceu} regiões de céu em ${output.imagens} imagens. Confira e clique em Salvar tabela antes de Reduzir.`);
+        // Êxito: redução e avisos de qualidade são apresentados no relatório final.
     } catch(error) {
         carregamentoAutomatico = false;
         window.alert(error.message);
