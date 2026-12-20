@@ -16,7 +16,22 @@ JK_MAXIMO = 1.0
 
 
 def medir_fluxo(img, x, y, r):
-    return float(aperture_photometry(img, CircularAperture((x, y), r))['aperture_sum'][0])
+    # Photutils expects a numeric image. FITS may use big-endian integers,
+    # masked arrays or data with an unsupported array dtype.
+    a = np.asarray(img, dtype=np.float64)
+    if a.ndim != 2:
+        raise ValueError(f'FITS não é imagem bidimensional (ndim={a.ndim}).')
+    if not np.isfinite(a).all():
+        raise ValueError('FITS contém valores NaN ou infinitos; revise a imagem.')
+    xx, yy, rr = float(x), float(y), float(r)
+    if not np.isfinite([xx, yy, rr]).all() or rr <= 0:
+        raise ValueError('Coordenadas ou raio da abertura inválidos.')
+    # Arrays contíguos float64 também evitam problemas de byte order.
+    phot = aperture_photometry(np.ascontiguousarray(a), CircularAperture((xx, yy), rr))
+    valor = float(phot['aperture_sum'][0])
+    if not np.isfinite(valor):
+        raise ValueError('Fluxo fotométrico não finito.')
+    return valor
 
 
 def detectar_estrelas(img, raio, fwhm=3.0):
@@ -77,7 +92,11 @@ def snr_aproximado(flux_liquido, npix, sigma_ceu, ganho, ruido_leitura=0):
 
     sigma_ceu é o desvio padrão por pixel do fundo e ganho em e-/ADU.
     """
-    if not np.isfinite(ganho) or ganho<=0:
+    flux_liquido, npix, sigma_ceu, ganho = (
+        float(flux_liquido), float(npix), float(sigma_ceu), float(ganho))
+    if not np.isfinite([flux_liquido, npix, sigma_ceu, ganho]).all():
+        raise ValueError('Parâmetro não numérico ou não finito no cálculo do SNR.')
+    if ganho<=0:
         raise ValueError('Ganho eletrônico não disponível; não é possível aplicar SNR>=30.')
     if flux_liquido <= 0:
         return 0.0
@@ -110,3 +129,4 @@ def selecionar_equilibradas(candidatos, minimo=MIN_ESTRELAS, alvo=ALVO_ESTRELAS)
     if np.ptp([c['jk'] for c in chosen])<0.2:
         raise ValueError('Estrelas muito concentradas em J-K (amplitude < 0,20 mag).')
     return chosen
+
