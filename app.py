@@ -800,18 +800,24 @@ def selecionar_automaticamente():
         if len(sky)<3:
             return jsonify(erro=f'Apenas {len(sky)} regiões de céu válidas; são necessárias pelo menos 3 para estimar o fundo.'),400
         etapa = 'montagem das medições para a tabela'
+        # Converter o retorno do WCS em escalares Python antes do JSON.
+        # Astropy/NumPy podem devolver ndarrays mesmo para uma coordenada única.
         rows=[]
         for bandkey,a,med,sig,gain,sat in series:
             filename=bandkey.split(':',1)[1]
             filtro=bandkey.split(':',1)[0]
             indice=dd[filtro].index(filename)
             ox,oy=posicoes[indice] if movel else obj
-            ora,odec=w.all_pix2world(ox,oy,0)
-            rows.append(dict(banda=bandkey,tipo='obj',x=ox,y=oy,ra=ora,dec=odec,flux=medir_fluxo(a,ox,oy,r),j=None,k=None,colors='red',sid='obj'))
+            ora,odec=w.all_pix2world(float(ox),float(oy),0)
+            ora=float(np.asarray(ora,dtype=float).item())
+            odec=float(np.asarray(odec,dtype=float).item())
+            if not (np.isfinite(ora) and np.isfinite(odec)):
+                raise ValueError(f'WCS não forneceu coordenadas válidas para {filename}.')
+            rows.append(dict(banda=bandkey,tipo='obj',x=float(ox),y=float(oy),ra=ora,dec=odec,flux=float(medir_fluxo(a,ox,oy,r)),j=None,k=None,colors='red',sid='obj'))
             for i,c in enumerate(selected):
-                rows.append(dict(banda=bandkey,tipo='src',x=c['x'],y=c['y'],ra=c['ra'],dec=c['dec'],j=c['j'],k=c['k'],flux=c['fluxes'][bandkey],colors='yellow',sid=f'src{i+1}'))
+                rows.append(dict(banda=bandkey,tipo='src',x=float(c['x']),y=float(c['y']),ra=float(c['ra']),dec=float(c['dec']),j=float(c['j']),k=float(c['k']),flux=float(c['fluxes'][bandkey]),colors='yellow',sid=f'src{i+1}'))
             for i,(x,y) in enumerate(sky):
-                rows.append(dict(banda=bandkey,tipo='sky',x=x,y=y,ra=None,dec=None,j=None,k=None,flux=medir_fluxo(a,x,y,r),colors='blue',sid=f'sky{i+1}'))
+                rows.append(dict(banda=bandkey,tipo='sky',x=float(x),y=float(y),ra=None,dec=None,j=None,k=None,flux=float(medir_fluxo(a,x,y,r)),colors='blue',sid=f'sky{i+1}'))
         avisos=[]
         if len(sky)<12: avisos.append(f'Apenas {len(sky)} regiões de céu; a dispersão do fundo pode ser pouco representativa.')
         if len(selected)<8: avisos.append(f'Apenas {len(selected)} estrelas válidas; confira a estabilidade dos coeficientes.')
