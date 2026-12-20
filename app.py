@@ -614,7 +614,15 @@ def selecionar_automaticamente():
         if not np.any(valido_cat):
             return jsonify(erro='2MASS consultado, mas sem fontes com J, K e coordenadas válidos no intervalo de cor.'),400
         indices_cat=np.flatnonzero(valido_cat)
-        csky=SkyCoord(ra=ra_cat[indices_cat]*u.deg,dec=dec_cat[indices_cat]*u.deg)
+        # Associação por separação angular: vetores NumPy float64 explícitos.
+        # Evita dtype object/colunas mascaradas em operações de coordenadas.
+        ra_valid=np.deg2rad(np.asarray(ra_cat[indices_cat], dtype=np.float64))
+        dec_valid=np.deg2rad(np.asarray(dec_cat[indices_cat], dtype=np.float64))
+        cat_xyz=np.column_stack((np.cos(dec_valid)*np.cos(ra_valid),
+                                 np.cos(dec_valid)*np.sin(ra_valid),
+                                 np.sin(dec_valid))).astype(np.float64)
+        limiar_rad=np.deg2rad(2.0/3600.0)
+        cos_limiar=np.cos(limiar_rad)
         # É necessário usar a mesma seleção para TODOS os filtros e tempos.
         series=[]
         with open(os.path.join(pasta,'data.json')) as fh:
@@ -643,20 +651,28 @@ def selecionar_automaticamente():
         candidates0=[]
         used_catalog=set()
         used_xy=[]
-        for candidate in candidates:
-            x,y=candidate['x'],candidate['y']
+        for num_candidato,candidate in enumerate(candidates,1):
+            etapa=f'associação/SNR: estrela candidata {num_candidato} de {len(candidates)}'
+            x,y=float(candidate['x']),float(candidate['y'])
             if np.hypot(x-obj[0],y-obj[1])<4*r: continue
             if any(np.hypot(x-px,y-py)<max(3*r,6) for px,py in used_xy):continue
             ra,dec=w.all_pix2world(x,y,0)
-            match,sep,_=match_coordinates_sky(SkyCoord(ra=ra*u.deg,dec=dec*u.deg),csky)
-            ix=int(indices_cat[int(match)])
-            if sep>2*u.arcsec or ix in used_catalog:continue
+            ra,dec=float(ra),float(dec)
+            if not (np.isfinite(ra) and np.isfinite(dec)): continue
+            a0,d0=np.deg2rad([ra,dec]).astype(np.float64)
+            xyz=np.array([np.cos(d0)*np.cos(a0),np.cos(d0)*np.sin(a0),np.sin(d0)],dtype=np.float64)
+            cos_sep=cat_xyz @ xyz
+            matched=int(np.argmax(cos_sep))
+            if cos_sep[matched]<cos_limiar: continue
+            ix=int(indices_cat[matched])
+            if ix in used_catalog:continue
             j,k=float(j_cat[ix]),float(k_cat[ix])
             # Verifica saturação por cabeçalho quando disponível.
             measurements={}
             snrs=[]
             valid=True
             for bandkey,a,med,sig,gain,sat in series:
+                etapa=f'fotometria/SNR: candidata {num_candidato}, imagem {bandkey}'
                 if sat is not None and np.max(a[max(0,int(y)-1):int(y)+2,max(0,int(x)-1):int(x)+2]) >= sat:
                     valid=False;break
                 flux=medir_fluxo(a,x,y,r)
@@ -828,4 +844,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
