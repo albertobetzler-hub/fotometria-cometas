@@ -310,10 +310,14 @@ def plotfits(dirname):
     reduzir.js_on_click(CustomJS(args=dict(source=source,base=request.url_root, dirname=dirname), code='''
     salvar_e_reduzir(source,base,dirname);
     '''))
+    diagnosticar = Button(label='Baixar diagnóstico', button_type='default')
+    diagnosticar.js_on_click(CustomJS(args=dict(source=source,base=request.url_root, dirname=dirname), code='''
+    salvar_e_reduzir(source,base,dirname,true);
+    '''))
     print("URL: ", f"{request.url_root}reducao/{dirname}")
     div, script = components(row(column(contrast,spinner,radio_title,radio_group, reset,copiar,auto,salvar, width=300),\
         column(graficos, tabela, sizing_mode='scale_width'),\
-        column(text1,apikey_input,text2,seletor,text3,send_astrometry,ganho_input,movimento,text4, reduzir, width=200)))
+        column(text1,apikey_input,text2,seletor,text3,send_astrometry,ganho_input,movimento,text4, reduzir, diagnosticar, width=200)))
 
     return render_template('plot.html', the_div=div, the_script=script,filename=dirdata['name'],bokeh=ver)
 
@@ -437,28 +441,43 @@ def recalc_fluxes():
 
 
 def centralizar(img, banda, cx, cy):
-    """Centroide pontual em janela pequena; permite manter clique inicial."""
+    """Refina o optocentro dentro da abertura de raio configurado pelo usuário.
+
+    O clique é a estimativa inicial; o cálculo utiliza somente os pixels
+    internos ao círculo desse raio. Se não houver sinal confiável ou ocorrer
+    deslocamento excessivo, preserva a posição indicada pelo observador.
+    """
     from photutils.centroids import centroid_com
-    r = max(4., min(10., float(session.get('r',8))))
-    x0, y0 = int(round(cx)), int(round(cy))
-    half = int(np.ceil(r))
+    cx, cy = float(cx), float(cy)
+    r = float(session.get('r', 8))
+    if not (np.isfinite(cx) and np.isfinite(cy) and np.isfinite(r) and r > 0):
+        return cx, cy
     h, w = img.shape
-    x1, x2 = max(0,x0-half), min(w,x0+half+1)
-    y1, y2 = max(0,y0-half), min(h,y0+half+1)
-    cut = np.asarray(img[y1:y2,x1:x2],float)
+    half = int(np.ceil(r))
+    x1, x2 = max(0, int(np.floor(cx))-half), min(w, int(np.floor(cx))+half+2)
+    y1, y2 = max(0, int(np.floor(cy))-half), min(h, int(np.floor(cy))+half+2)
+    cut = np.asarray(img[y1:y2, x1:x2], dtype=float)
     if cut.size < 9:
-        return float(cx),float(cy)
-    median = np.nanmedian(cut)
-    patch = np.clip(np.nan_to_num(cut-median), 0, None)
-    if patch.sum()<=0:
-        return float(cx),float(cy)
-    mx,my = centroid_com(patch)
-    if not (np.isfinite(mx) and np.isfinite(my)):
-        return float(cx),float(cy)
-    nx,ny = x1+float(mx), y1+float(my)
-    if np.hypot(nx-cx,ny-cy)>r/2:
-        return float(cx),float(cy)
-    return nx,ny
+        return cx, cy
+    yy, xx = np.mgrid[y1:y2, x1:x2]
+    inside = (xx-cx)**2 + (yy-cy)**2 <= r*r
+    valid = inside & np.isfinite(cut)
+    if valid.sum() < 3:
+        return cx, cy
+    # Remove o nível local de fundo antes de estimar o centro de luz.
+    background = float(np.median(cut[valid]))
+    signal = np.where(valid, np.maximum(np.nan_to_num(cut-background, nan=0.0), 0.0), 0.0)
+    if signal.sum() <= 0:
+        return cx, cy
+    # Centro de massa, sem olhar fora da abertura selecionada.
+    px, py = centroid_com(signal)
+    nx, ny = x1+float(px), y1+float(py)
+    if not (np.isfinite(nx) and np.isfinite(ny)):
+        return cx, cy
+    # Evita que uma fonte vizinha capture a abertura.
+    if np.hypot(nx-cx, ny-cy) > r/2:
+        return cx, cy
+    return nx, ny
 
 
 def query_2MASS(ra,dec):
@@ -671,14 +690,18 @@ def selecionar_automaticamente():
             return jsonify(erro='Marque um único objeto na imagem de referência.'),400
         obj=(float(referencia_objs[0]['x']),float(referencia_objs[0]['y']))
         movel=req.get('movimento')=='movel'
-        posicoes={}
+        # No modo fixo, o centro clicado na referência serve apenas de ponto
+        # inicial para a busca do centroide em CADA FITS.
+        # No modo móvel, cada FITS deve ter seu próprio clique inicial.
+        sementes={}
         if movel:
-            # Para alvos móveis não copiar silenciosamente o centro entre épocas.
-            for indice,arquivo_v in enumerate(dd['fitsV']):
-                marca=[o for o in objs if o.get('banda')=='fitsV:'+arquivo_v]
-                if len(marca)!=1:
-                    return jsonify(erro=f'Objeto móvel: marque o optocentro na imagem V {indice+1} ({arquivo_v}).'),400
-                posicoes[indice]=(float(marca[0]['x']),float(marca[0]['y']))
+            for fil in BANDAS:
+                for filename in dd[fil]:
+                    bandkey=f'{fil}:{filename}'
+                    marca=[o for o in objs if o.get('banda')==bandkey]
+                    if len(marca)!=1:
+                        return jsonify(erro=f'Objeto móvel: marque uma vez o objeto na imagem {bandkey}.'),400
+                    sementes[bandkey]=(float(marca[0]['x']),float(marca[0]['y']))
         etapa = 'detecção de estrelas na referência'
         candidates, bg, noise = detectar_estrelas(img,r)
         if not candidates:
@@ -850,7 +873,8 @@ def selecionar_automaticamente():
             filename=bandkey.split(':',1)[1]
             filtro=bandkey.split(':',1)[0]
             indice=dd[filtro].index(filename)
-            ox,oy=posicoes[indice] if movel else obj
+            inicio = sementes[bandkey] if movel else obj
+            ox,oy=centralizar(a,bandkey,*inicio)
             ora,odec=w.all_pix2world(float(ox),float(oy),0)
             ora=float(np.asarray(ora,dtype=float).item())
             odec=float(np.asarray(odec,dtype=float).item())
@@ -995,6 +1019,36 @@ def reducao(dirname):
             with open(diagnostico,encoding='utf-8') as diagnostico_file:
                 info = json.load(diagnostico_file)
             resultado['Selecao'] = pd.DataFrame([{'criterio':key,'quantidade':value} for key,value in info.items()])
+        # Diagnóstico opcional e separado. Não altera as equações, as máscaras,
+        # os coeficientes nem o Excel simplificado entregue por padrão.
+        if request.args.get('diagnostico') == '1':
+            from io import BytesIO
+            from zipfile import ZipFile, ZIP_DEFLATED
+            saidas = BytesIO()
+            referencias = resultado['Referencias'].copy()
+            # Índice preservado da ordem de registro das estimativas por estrela.
+            referencias['indice_estrela'] = referencias.groupby('exposicao').cumcount() + 1
+            estimativas = resultado['Estimativas'].pivot_table(
+                index=['exposicao','indice_estrela'],
+                columns='grandeza', values='estimativa_mag', aggfunc='first'
+            ).reset_index()
+            referencias = referencias.merge(
+                estimativas, how='left', on=['exposicao','indice_estrela'],
+                suffixes=('', '_objeto')
+            )
+            with ZipFile(saidas, 'w', ZIP_DEFLATED) as arquivo_zip:
+                for nome, quadro in (
+                    ('01_referencias_e_estimativas.csv', referencias),
+                    ('02_coeficientes.csv', resultado['Coeficientes']),
+                    ('03_residuos.csv', resultado['Residuos']),
+                    ('04_resumo.csv', resultado['Resumo']),
+                    ('05_medicoes.csv', resultado['Medicoes']),
+                    ('06_alertas.csv', resultado['Alertas']),
+                ):
+                    arquivo_zip.writestr(nome, quadro.to_csv(index=False).encode('utf-8-sig'))
+            saidas.seek(0)
+            return send_file(saidas, mimetype='application/zip', as_attachment=True,
+                             download_name='diagnostico_fotometria.zip')
         # Arquivo de entrega: somente JD, V, B-V, V-R e dispersões.
         # As tabelas diagnósticas continuam calculadas internamente.
         from astropy.time import Time
