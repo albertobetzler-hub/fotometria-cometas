@@ -31,6 +31,8 @@ from astroquery.ipac.irsa import Irsa
 from astropy.stats import sigma_clipped_stats
 from photutils.detection import DAOStarFinder
 from photutils.aperture import CircularAperture, aperture_photometry
+from selecao_automatica import (detectar_estrelas, selecionar_ceu, selecionar_equilibradas,
+    snr_aproximado, medir_fluxo)
 
 import statsmodels.formula.api as smf
 
@@ -64,17 +66,11 @@ def allowed_file(filename):
 def normal(valores):
     import numpy as np
 
-    n, m = valores.shape
-    b = float(np.max(valores))
-    a = float(np.min(valores))
-    ba = b-a
-
-    imagem = np.zeros(valores.shape)
-    for i in range(n):
-        for j in range(m):
-            imagem[i,j] = (float(valores[i,j])-a)/ba
-
-    return imagem
+    valores = np.asarray(valores, dtype=float)
+    a, b = np.nanmin(valores), np.nanmax(valores)
+    if not np.isfinite(a) or not np.isfinite(b) or b <= a:
+        return np.zeros_like(valores, dtype=float)
+    return np.nan_to_num((valores-a)/(b-a), nan=0., posinf=1., neginf=0.)
 
 
 @app.route("/")
@@ -122,6 +118,8 @@ def upload_file():
 
     if not dirdata['fitsV'] or not (dirdata['fitsB'] or dirdata['fitsR']):
         return 'Envie V e pelo menos B ou R.', 400
+    if any(dirdata[b] and len(dirdata[b]) != len(dirdata['fitsV']) for b in ('fitsB','fitsR')):
+        return 'Quantidade de FITS B/R diferente de V. Envie pares ou trios correspondentes.', 400
     if not dirdata['wcsref']:
         dirdata['wcsref'] = dirdata['fitsV'][0]
     if dirdata['wcsref'] not in sum([dirdata[b] for b in BANDAS], []):
@@ -161,10 +159,10 @@ def plotfits(dirname):
     for fil in BANDAS:
         for fname in dirdata[fil]:
             img, header = fits.getdata(session['pathname']+fname, header=True)
-            session['stats'][f'{fil}:{fname}'] = sigma_clipped_stats(img,sigma=3.0)
+            session['stats'][f'{fil}:{fname}'] = tuple(float(z) for z in sigma_clipped_stats(img,sigma=3.0))
 
             # a data de observação de cada imagem    
-            session['date'][f'{fil}:{fname}'] = Time(header['DATE-OBS']).jd if 'DATE-OBS' in header else None
+            session['date'][f'{fil}:{fname}'] = float(Time(header['DATE-OBS']).jd) if 'DATE-OBS' in header else None
 
             # if not celestial:
             #     celestial = WCS(header).has_celestial
@@ -189,7 +187,7 @@ def plotfits(dirname):
     # Abrindo coordenadas se salvas
     try:
         cordata = pd.read_excel(session['pathname']+'data.xlsx').to_dict('list')
-        print(cordata)
+
         if len(cordata) > 0:
             source.stream(cordata)
             print(f'Coordenadas carregadas com {len(cordata)}')
@@ -269,13 +267,16 @@ def plotfits(dirname):
 
     text2 = Div(text='''<p>2. Selecione qual imagem será usada como referência para o\
                 astrometry.net e para o cálculo das coordenadas celestes</p>''')
-    seletor = Select(title='Escolha a imagem de referência', options=[*session['stats'].keys()])
+    seletor = Select(title='Escolha a imagem de referência', value='fitsV:'+dirdata['fitsV'][0], options=[*session['stats'].keys()])
 
     text3 = Div(text='3. Clique abaixo pra requisitar a correção WCS')
     send_astrometry = Toggle(label='Solução de placa do astrometry.net', disabled=celestial)
     send_astrometry.js_on_click(CustomJS(args=dict(key=apikey_input, source=source, selected=seletor), code='''
     send_astrometry(cb_obj,key,source,selected);
     '''))
+
+    ganho_input = TextInput(title='Ganho e-/ADU (opcional, se não constar nos FITS)', placeholder='Ex.: 1.5')
+    movimento = Select(title='Comportamento do objeto', value='fixo', options=[('fixo','Fixo na imagem'),('movel','Móvel entre exposições')])
 
     # o Botão de salvar irá enviar um json para o servidor que irá ler e fazer os procedimentos posteriores
     text4 = Div(text='4. Salve a tabela de table clicando em salvar.')
@@ -294,14 +295,19 @@ def plotfits(dirname):
     add_data(source,ref,radio,active);
     '''))
     
+    auto = Button(label='Selecionar estrelas e céu automaticamente', button_type='primary')
+    auto.js_on_click(CustomJS(args=dict(source=source,ref=seletor,ganho=ganho_input,movimento=movimento),code='''
+    selecionar_automaticamente(source,ref,ganho,movimento);
+    '''))
+
     reduzir = Button(label='Reduzir', button_type='primary')
-    reduzir.js_on_click(CustomJS(args=dict(base=request.url_root, dirname=dirname), code='''
-    window.open(base+"reducao/"+dirname,"_self");
+    reduzir.js_on_click(CustomJS(args=dict(source=source,base=request.url_root, dirname=dirname), code='''
+    salvar_e_reduzir(source,base,dirname);
     '''))
     print("URL: ", f"{request.url_root}reducao/{dirname}")
-    div, script = components(row(column(contrast,spinner,radio_title,radio_group, reset,copiar,salvar, width=300),\
+    div, script = components(row(column(contrast,spinner,radio_title,radio_group, reset,copiar,auto,salvar, width=300),\
         column(graficos, tabela, sizing_mode='scale_width'),\
-        column(text1,apikey_input,text2,seletor,text3,send_astrometry,text4, reduzir, width=200)))
+        column(text1,apikey_input,text2,seletor,text3,send_astrometry,ganho_input,movimento,text4, reduzir, width=200)))
 
     return render_template('plot.html', the_div=div, the_script=script,filename=dirdata['name'],bokeh=ver)
 
@@ -333,12 +339,15 @@ def recalc_fluxes():
     with open(session['pathname']+'data.json','w') as f:
         json.dump(dirdata,f)
 
-    for banda in data['banda']:
-        fname = banda.split(':')[1]
+    for banda in data['banda'].unique():
+        fname = banda.split(':',1)[1]
         img = fits.getdata(session['pathname']+fname)
-        aperture = CircularAperture(data[['x','y']][data['banda']==banda], r)
-        fluxes = aperture_photometry(img,aperture)
-        data.loc[data['banda']==banda, 'flux'] = fluxes['aperture_sum']
+        chosen = data['banda']==banda
+        coords = data.loc[chosen, ['x','y']].to_numpy(float)
+        if len(coords):
+            aperture = CircularAperture(coords, r)
+            fluxes = aperture_photometry(img,aperture)
+            data.loc[chosen, 'flux'] = np.asarray(fluxes['aperture_sum'],dtype=float)
 
 
     res = make_response(data.to_json(),200)
@@ -347,57 +356,48 @@ def recalc_fluxes():
 
 
 def centralizar(img, banda, cx, cy):
-    '''
-    Encontra uma fonte dentro de uma abertura com o raio definido pelo usuário
-    '''
-
-    xmax, ymax = img.shape
-    dmin = np.sqrt(xmax*xmax+ymax*ymax)
-
-    r = session['r']
-    aperture = CircularAperture((cx,cy), r)
-    mask = aperture.to_mask()
-    print(mask)
-    _, median, std = session['stats'][banda]
-    find = DAOStarFinder(fwhm=3, threshold=3*std)
-    cr = find((img-median)*mask.to_image(img.shape))
-    if cr:
-        print(cr)
-        # Pega o índice mais próxima do ponto clicado
-        for i in range(len(cr)):
-            x = cr[i]['xcentroid']
-            y = cr[i]['ycentroid']
-            d = np.sqrt((x-cx)**2+(y-cy)**2)
-            if d<dmin:
-                dmin = d
-                cx = cr[i]['xcentroid']
-                cy = cr[i]['ycentroid']
-
-    return cx,cy
+    """Centroide pontual em janela pequena; permite manter clique inicial."""
+    from photutils.centroids import centroid_com
+    r = max(4., min(10., float(session.get('r',8))))
+    x0, y0 = int(round(cx)), int(round(cy))
+    half = int(np.ceil(r))
+    h, w = img.shape
+    x1, x2 = max(0,x0-half), min(w,x0+half+1)
+    y1, y2 = max(0,y0-half), min(h,y0+half+1)
+    cut = np.asarray(img[y1:y2,x1:x2],float)
+    if cut.size < 9:
+        return float(cx),float(cy)
+    median = np.nanmedian(cut)
+    patch = np.clip(np.nan_to_num(cut-median), 0, None)
+    if patch.sum()<=0:
+        return float(cx),float(cy)
+    mx,my = centroid_com(patch)
+    if not (np.isfinite(mx) and np.isfinite(my)):
+        return float(cx),float(cy)
+    nx,ny = x1+float(mx), y1+float(my)
+    if np.hypot(nx-cx,ny-cy)>r/2:
+        return float(cx),float(cy)
+    return nx,ny
 
 
 def query_2MASS(ra,dec):
-    '''
-    Busca no 2MASS dado um campo com o raio definido pelo usuário
-    '''
-
-    w = WCS(fits.getheader(session['wcs']))
-    r = session['r']
-    orim = SkyCoord(w.wcs_pix2world([(0,0)],0), unit='deg')
-    opr = SkyCoord(w.wcs_pix2world([(r,0)],0), unit='deg')
-    rw = orim.separation(opr)[0]
-    print('Separação',rw)
-
-    crval = SkyCoord(ra=ra, dec=dec, unit='deg', frame='icrs')
-
-    Q = Irsa.query_region(crval,catalog='fp_psc',spatial='Cone',\
-                          radius=rw)[['ra','dec','j_m','k_m']].to_pandas()
-    print(Q)
-    m = SkyCoord(ra=Q['ra'],dec=Q['dec'], unit=('deg','deg'), frame='icrs')
-    idx, _, _ = match_coordinates_sky(crval,m)
-
-    j , k = Q.loc[idx][['j_m','k_m']]
-    return j, k
+    """Associa a fonte mais próxima; sem dados válidos retorna (None,None)."""
+    import astropy.units as u
+    center = SkyCoord(ra=float(ra)*u.deg, dec=float(dec)*u.deg)
+    Q = Irsa.query_region(center,catalog='fp_psc', spatial='Cone',radius=4*u.arcsec)
+    if Q is None or len(Q)==0:
+        return None,None
+    m = SkyCoord(ra=np.asarray(Q['ra'],float)*u.deg,dec=np.asarray(Q['dec'],float)*u.deg)
+    idx,sep,_ = match_coordinates_sky(center,m)
+    if sep > 2*u.arcsec:
+        return None,None
+    try:
+        j,k = float(Q['j_m'][idx]),float(Q['k_m'][idx])
+    except (TypeError,ValueError,IndexError):
+        return None,None
+    if not (np.isfinite(j) and np.isfinite(k) and -.1<j-k<1.):
+        return None,None
+    return j,k
 
 
 @app.route('/add', methods=['POST'])
@@ -424,15 +424,18 @@ def add_radec():
     # Pega as coordenadas celestes se houver correção
     w = WCS(fits.getheader(session['wcs']))
     if w.has_celestial:
-        ra, dec = w.wcs_pix2world([(req['x'],req['y'])],1)[0]
+        ra, dec = w.wcs_pix2world([(req['x'],req['y'])],0)[0]
         req['ra'] = ra
         req['dec'] = dec
         if req['tipo'] == 'src':
-            req['j'], req['k'] = query_2MASS(ra,dec)
+            try:
+                req['j'], req['k'] = query_2MASS(ra,dec)
+            except Exception as exc:
+                app.logger.warning('2MASS indisponível para a fonte: %s', exc)
+                req['j'], req['k'] = None, None
         else:
             req['j'], req['k'] = 'na','na'
-    print(req)
-    print(jsonify(req))
+
     return make_response(jsonify(req), 200)
 
 
@@ -447,7 +450,7 @@ def solveplateastrometry(key,data=None,filepath=None):
     while try_again:
         try:
             if not submission_id:
-                if not data:
+                if data is None:
                     print("Requisitando com upload da imagem: ", filepath)
                     wcs_header = ast.solve_from_image(filepath, force_image_upload=True,
                                  submission_id=submission_id, solve_timeout=120)
@@ -455,7 +458,7 @@ def solveplateastrometry(key,data=None,filepath=None):
                 elif isinstance(data,pd.DataFrame) and isinstance(filepath,str):
                     print(data)
                     with fits.open(filepath) as f:
-                        w, h = f[0].data.shape
+                        h, w = f[0].data.shape
                     wcs_header = ast.solve_from_source_list(data['x'], data['y'],
                                  submission_id=submission_id, image_width=w, image_height=h,
                                  solve_timeout=120)
@@ -475,8 +478,8 @@ def solveplateastrometry(key,data=None,filepath=None):
     return wcs_header
 
 
-@app.route("/astrometry_net/<key>/<dirname>/<filename>", methods=["POST","GET"])
-def astrometrysolve(key,dirname,filename):
+@app.route("/astrometry_net/<dirname>/<filename>", methods=["POST"])
+def astrometrysolve(dirname,filename):
     '''
     Essa função faz a requisição para o astrometry.net,
     tem espaço para usar o método get, possivelmente implementarei
@@ -485,13 +488,18 @@ def astrometrysolve(key,dirname,filename):
     '''
     if request.method=='POST':
 
-        req = request.get_json()
-        data = pd.DataFrame(req)
-        sdata = data[data['tipo']=='src']
-        filepath = UPLOAD_FOLDER+'/'+dirname+'/'+filename
+        req = request.get_json() or {}
+        key = req.get('api_key','')
+        if not key:
+            return jsonify(message='Chave Astrometry.net necessária.'),400
+        data = pd.DataFrame(req.get('table',{}))
+        sdata = data[data['tipo']=='src'] if 'tipo' in data else data.iloc[:0]
+        if dirname != os.path.basename(session.get('pathname','').rstrip('/')):
+            return jsonify(message='Sessão incompatível.'),403
+        filepath = os.path.join(session['pathname'],secure_filename(filename))
 
         # Primeira tentativa apenas com a lista de estrelas
-        if len(data):
+        if len(sdata)>=4:
             print('Tentando com a lista de coordenadas')
             wcs_header = solveplateastrometry(key,sdata[['x','y']],filepath)
         else:
@@ -512,6 +520,149 @@ def astrometrysolve(key,dirname,filename):
             return make_response({'message': 'OK'}, 200)
 
         return make_response(jsonify({'message': 'NO'}),200)
+
+
+@app.route('/selecionar_automaticamente',methods=['POST'])
+def selecionar_automaticamente():
+    """Detecta e mede referências uma única vez, reutilizando posições em FITS alinhados."""
+    import astropy.units as u
+    try:
+        req=request.get_json(force=True)
+        pasta=session.get('pathname')
+        if not pasta:
+            return jsonify(erro='Sessão não inicializada.'),400
+        with open(os.path.join(pasta,'data.json')) as fh:
+            dd=json.load(fh)
+        origem=req.get('referencia') or 'fitsV:'+dd['fitsV'][0]
+        if ':' not in origem:
+            return jsonify(erro='Escolha uma imagem de referência.'),400
+        banda,nome=origem.split(':',1)
+        if nome not in dd.get(banda,[]):
+            return jsonify(erro='Imagem de referência inválida.'),400
+        r=float(session.get('r',dd['r']))
+        img,hdr=fits.getdata(os.path.join(pasta,nome),header=True)
+        w=WCS(fits.getheader(session['wcs']))
+        if not w.has_celestial:
+            return jsonify(erro='Primeiro obtenha a solução WCS com sua chave Astrometry.net.'),400
+        ganho_manual=req.get('ganho_manual')
+        if ganho_manual is not None and ganho_manual!='':
+            ganho_manual=float(ganho_manual)
+            if not np.isfinite(ganho_manual) or ganho_manual<=0:
+                return jsonify(erro='Ganho eletrônico precisa ser positivo.'),400
+        objects=req.get('objetos',[])
+        objs=[o for o in objects if o.get('tipo')=='obj']
+        referencia_objs=[o for o in objs if o.get('banda')==origem]
+        if len(referencia_objs)!=1:
+            return jsonify(erro='Marque um único objeto na imagem de referência.'),400
+        obj=(float(referencia_objs[0]['x']),float(referencia_objs[0]['y']))
+        movel=req.get('movimento')=='movel'
+        posicoes={}
+        if movel:
+            # Para alvos móveis não copiar silenciosamente o centro entre épocas.
+            for indice,arquivo_v in enumerate(dd['fitsV']):
+                marca=[o for o in objs if o.get('banda')=='fitsV:'+arquivo_v]
+                if len(marca)!=1:
+                    return jsonify(erro=f'Objeto móvel: marque o optocentro na imagem V {indice+1} ({arquivo_v}).'),400
+                posicoes[indice]=(float(marca[0]['x']),float(marca[0]['y']))
+        candidates, bg, noise = detectar_estrelas(img,r)
+        if not candidates:
+            return jsonify(erro='Nenhuma estrela detectada na imagem de referência.'),400
+        # Sem coordenadas duplicadas: consultar 2MASS em lote, uma só vez.
+        h,ww=img.shape
+        center=w.pixel_to_world(ww/2,h/2)
+        corners=w.pixel_to_world(np.array([0.,float(ww),0.,float(ww)]),np.array([0.,0.,float(h),float(h)]))
+        radius=max(center.separation(corners).to(u.deg)) + 10*u.arcsec
+        catalog=Irsa.query_region(center,catalog='fp_psc',spatial='Cone',radius=radius)
+        if catalog is None or len(catalog)==0:
+            return jsonify(erro='Nenhuma fonte 2MASS encontrada no campo.'),400
+        csky=SkyCoord(ra=np.asarray(catalog['ra'],float)*u.deg,dec=np.asarray(catalog['dec'],float)*u.deg)
+        # É necessário usar a mesma seleção para TODOS os filtros e tempos.
+        series=[]
+        with open(os.path.join(pasta,'data.json')) as fh:
+            names=json.load(fh)
+        for fil in BANDAS:
+            for filename in names[fil]:
+                bandkey=f'{fil}:{filename}'
+                a, head=fits.getdata(os.path.join(pasta,filename),header=True)
+                if a.shape!=img.shape:
+                    return jsonify(erro=f'{filename}: dimensões diferentes da referência.'),400
+                gain=head.get('GAIN',head.get('EGAIN'))
+                try:
+                    gain=float(gain)
+                    if not np.isfinite(gain) or gain<=0: gain=None
+                except (ValueError,TypeError): gain=None
+                if gain is None: gain=ganho_manual
+                if gain is None:
+                    return jsonify(erro=f'{filename}: informe o ganho (e-/ADU) ou inclua GAIN no FITS para avaliar SNR >= 30.'),400
+                _,med,sig=sigma_clipped_stats(a,sigma=3)
+                sat=head.get('SATURATE',head.get('SATLEVEL',head.get('MAXLIN')))
+                try: sat=float(sat) if sat is not None else None
+                except (ValueError,TypeError): sat=None
+                series.append((bandkey,a,float(med),float(sig),gain,sat))
+        candidates0=[]
+        used_catalog=set()
+        used_xy=[]
+        for candidate in candidates:
+            x,y=candidate['x'],candidate['y']
+            if np.hypot(x-obj[0],y-obj[1])<4*r: continue
+            if any(np.hypot(x-px,y-py)<max(3*r,6) for px,py in used_xy):continue
+            ra,dec=w.all_pix2world(x,y,0)
+            match,sep,_=match_coordinates_sky(SkyCoord(ra=ra*u.deg,dec=dec*u.deg),csky)
+            ix=int(match)
+            if sep>2*u.arcsec or ix in used_catalog:continue
+            try:
+                j,k=float(catalog['j_m'][ix]),float(catalog['k_m'][ix])
+            except (ValueError,TypeError):continue
+            if not(np.isfinite(j) and np.isfinite(k) and -.1<j-k<1.):continue
+            # Verifica saturação por cabeçalho quando disponível.
+            measurements={}
+            snrs=[]
+            valid=True
+            for bandkey,a,med,sig,gain,sat in series:
+                if sat is not None and np.max(a[max(0,int(y)-1):int(y)+2,max(0,int(x)-1):int(x)+2]) >= sat:
+                    valid=False;break
+                flux=medir_fluxo(a,x,y,r)
+                net=flux - np.pi*r*r*med
+                snr=snr_aproximado(net,np.pi*r*r,sig,gain)
+                if snr<30: valid=False;break
+                measurements[bandkey]=flux
+                snrs.append(snr)
+            if not valid:continue
+            used_catalog.add(ix)
+            used_xy.append((x,y))
+            candidates0.append(dict(x=x,y=y,ra=ra,dec=dec,j=j,k=k,snr=min(snrs),fluxes=measurements))
+        selected=selecionar_equilibradas(candidates0)
+        sky=selecionar_ceu(img,r,candidates,obj)
+        # Evitar regiões contaminadas em qualquer banda, não apenas na referência.
+        sky_validas=[]
+        for x,y in sky:
+            livre=True
+            for _,a,med,sig,_,_ in series:
+                area=np.pi*r*r
+                if abs(medir_fluxo(a,x,y,r)-area*med)>3*max(1.,sig)*np.sqrt(area):
+                    livre=False;break
+            if livre:sky_validas.append((x,y))
+        sky=sky_validas
+        if len(sky)<12:
+            return jsonify(erro=f'Apenas {len(sky)} regiões de céu válidas em todas as bandas; são necessárias pelo menos 12.'),400
+        rows=[]
+        for bandkey,a,med,sig,gain,sat in series:
+            filename=bandkey.split(':',1)[1]
+            filtro=bandkey.split(':',1)[0]
+            indice=dd[filtro].index(filename)
+            ox,oy=posicoes[indice] if movel else obj
+            ora,odec=w.all_pix2world(ox,oy,0)
+            rows.append(dict(banda=bandkey,tipo='obj',x=ox,y=oy,ra=ora,dec=odec,flux=medir_fluxo(a,ox,oy,r),j=None,k=None,colors='red',sid='obj'))
+            for i,c in enumerate(selected):
+                rows.append(dict(banda=bandkey,tipo='src',x=c['x'],y=c['y'],ra=c['ra'],dec=c['dec'],j=c['j'],k=c['k'],flux=c['fluxes'][bandkey],colors='yellow',sid=f'src{i+1}'))
+            for i,(x,y) in enumerate(sky):
+                rows.append(dict(banda=bandkey,tipo='sky',x=x,y=y,ra=None,dec=None,j=None,k=None,flux=medir_fluxo(a,x,y,r),colors='blue',sid=f'sky{i+1}'))
+        return jsonify(linhas=rows,estrelas=len(selected),ceu=len(sky),imagens=len(series))
+    except (ValueError,KeyError,TypeError,IndexError,OSError) as exc:
+        return jsonify(erro=str(exc)),400
+    except Exception as exc:
+        app.logger.exception('Falha na seleção automática')
+        return jsonify(erro=f'Falha na detecção ou no catálogo: {type(exc).__name__}. Consulte os logs.'),502
 
 
 @app.route("/resultado", methods=["POST"])

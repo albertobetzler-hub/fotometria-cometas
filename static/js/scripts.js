@@ -60,7 +60,9 @@ const COLORS = ['red','yellow','blue'];
 var N = 0;
 
 
+var carregamentoAutomatico = false;
 function source_onchange(cb_obj, radio=null, graficos=null) {
+    if(carregamentoAutomatico) return;
 
     let data = cb_obj.data;
 
@@ -249,7 +251,7 @@ function send_astrometry(cb_obj, key, source, selected) {
     var entry = source.data;
     var name = `${window.location.pathname}`.split('/')[2];
     name = name + '/' + selected.value.split(':')[1];
-    const url = window.origin + '/astrometry_net/'+key.value+'/'+name
+    const url = window.origin + '/astrometry_net/'+name
     console.log(url)
 
     if(key.value==='') {
@@ -264,7 +266,7 @@ function send_astrometry(cb_obj, key, source, selected) {
         fetch(url, {
             method: "POST",
             credentials: "include",
-            body: JSON.stringify(entry),
+            body: JSON.stringify({api_key:key.value, table:entry}),
             cache: "no-cache",
             headers: new Headers({
                 "content-type": "application/json"
@@ -369,62 +371,48 @@ function reset_onclick(source,tabela) {
 }
 
 
-const add_data = async(source, ref, radio, graficos) => {
-    // Função que irá copiar os dados da imagem de referência
-
-    console.log(ref.value, graficos.active);
-    let data = source.data;
-    let active = graficos.active;
-    let banda = graficos.tabs[active].title;
-    let refv = ref.value;
-
-    let n = data['x'].length; // quantidades de linhas existentes na tabela
-
-    // Pegando os sid's que já existem na aba ativa
-    let sid = [];
-    for(let i=0;i<n;i++) {
-        if(data['banda'][i]===banda && data['tipo'][i]!=='obj') {
-            sid.push(data['sid'][i])
-        }
+const add_data = async (source, ref, radio, graficos) => {
+    const from = ref.value;
+    const to = graficos.tabs[graficos.active].title;
+    if(from === to) {window.alert('Selecione outra aba para copiar.');return;}
+    const src = source.data;
+    const labels = ['ra','dec','x','y','flux','j','k','tipo','banda','sid','colors'];
+    const rows=[];
+    const seen = new Set();
+    for(let i=0;i<src.x.length;i++) {
+        if(src.banda[i]===to) seen.add(String(src.sid[i]));
     }
-    console.log('sid:',sid, 'refv:', refv)
-    let newdata = {
-        'sid': [].slice.call(data['sid']),
-        'banda': data['banda'],
-        'tipo': data['tipo'],
-        'colors': data['colors'],
-        'x': [].slice.call(data['x']),
-        'y': [].slice.call(data['y']),
-        'ra': [].slice.call(data['ra']),
-        'dec': [].slice.call(data['dec']),
-        'flux': [].slice.call(data['flux']),
-        'j': [].slice.call(data['j']),
-        'k': [].slice.call(data['k']),
+    for(let i=0;i<src.x.length;i++) {
+        if(src.banda[i]!==from) continue;
+        const id = src.sid[i] === null || src.sid[i] === 'na' || src.sid[i] === undefined ?
+             `${src.tipo[i]}:${i}` : String(src.sid[i]);
+        if(seen.has(id)) continue;
+        seen.add(id);
+        const r={};
+        for(const k of labels) r[k]=src[k][i];
+        r.banda=to; r.sid=id; r.flux=0;
+        rows.push(r);
     }
-    //let newData = make_entry(data);
-    for(let i=0;i<n;i++) {
-        // console.log('P: ',refv, 'T', data['banda'][i])
-        console.log('Testando:',i, sid)
-        if(data['banda'][i]===refv && data['tipo'][i]!=='obj' && !sid.includes(i)) {
-            // await new Promise(r => setTimeout(r,1000));
-            newdata['sid'].push(i); // copia o índice do ponto original
-            newdata['x'].push(data['x'][i]);
-            newdata['y'].push(data['y'][i]);
-            newdata['flux'].push(0);
-            newdata['tipo'].push(data['tipo'][i]);
-            newdata['banda'].push(graficos.tabs[active].title);
-            newdata['ra'].push(data['ra'][i]);
-            newdata['dec'].push(data['dec'][i]);
-            newdata['j'].push(data['j'][i]);
-            newdata['k'].push(data['k'][i]);
-            newdata['colors'].push(data['colors'][i]);
-            source.data = newdata;
-            source_onchange(source, null, graficos);
-        }
-    }
-
-    console.log('Copiado!')
-}
+    if(!rows.length){window.alert('Nenhuma coordenada nova a copiar.');return;}
+    try {
+        // Recalcular fluxos no servidor na banda de destino antes de atualizar a interface.
+        const resp=await fetch(`${window.origin}/fluxes`,{
+            method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({r: graficos.tabs[graficos.active].child.renderers[1].glyph.radius,
+                x:rows.map(r=>r.x),y:rows.map(r=>r.y),flux:rows.map(r=>r.flux),banda:rows.map(r=>r.banda)})
+        });
+        if(!resp.ok) throw new Error('Falha ao medir os fluxos na banda destino');
+        const measured=await resp.json();
+        for(let i=0;i<rows.length;i++) rows[i].flux=measured.flux[i];
+        const newdata={};
+        for(const k of labels) newdata[k]=src[k].slice().concat(rows.map(r=>r[k]));
+        carregamentoAutomatico=true;
+        source.data=newdata;
+        carregamentoAutomatico=false;
+        source.change.emit();
+        window.alert(`Copiados ${rows.length} pontos para ${to}.`);
+    } catch(e) {carregamentoAutomatico=false;window.alert(e.message);}
+};
 
 
 function f(cb_obj,radio,source,r) {
@@ -436,4 +424,52 @@ function f(cb_obj,radio,source,r) {
     console.log('radio', radio);
     console.log('source', source);
     console.log('circulo', r);
+}
+
+
+async function selecionar_automaticamente(source, ref, ganho, movimento) {
+    const data = source.data;
+    const objetos = [];
+    for(let i=0;i<data.x.length;i++) {
+        if(data.tipo[i] === 'obj')
+            objetos.push({tipo:'obj', banda:data.banda[i], x:data.x[i], y:data.y[i]});
+    }
+    if(objetos.filter(o=>o.banda===ref.value).length !== 1) {
+        window.alert('Marque um único objeto na imagem de referência antes da seleção automática.');
+        return;
+    }
+    if(!window.confirm('Substituir as marcações existentes pelas seleções automáticas em todas as imagens?')) return;
+    try {
+        const response = await fetch(`${window.origin}/selecionar_automaticamente`,{
+            method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({referencia:ref.value,objetos,ganho_manual:ganho.value,movimento:movimento.value})
+        });
+        const output = await response.json();
+        if(!response.ok) throw new Error(output.erro || 'Falha na seleção automática');
+        const keys = ['ra','dec','x','y','flux','j','k','tipo','banda','sid','colors'];
+        const converted = {};
+        keys.forEach(k => converted[k]=output.linhas.map(row => row[k] ?? null));
+        carregamentoAutomatico = true;
+        source.data = converted;
+        carregamentoAutomatico = false;
+        source.change.emit();
+        window.alert(`${output.estrelas} estrelas e ${output.ceu} regiões de céu em ${output.imagens} imagens. Confira e clique em Salvar tabela antes de Reduzir.`);
+    } catch(error) {
+        carregamentoAutomatico = false;
+        window.alert(error.message);
+    }
+}
+
+
+async function salvar_e_reduzir(source, base, dirname) {
+    const data=make_entry(source.data);
+    if(!data.x.length) {window.alert('Marque o objeto e selecione estrelas e céu.');return;}
+    try {
+        const response=await fetch(`${window.origin}/resultado`,{
+            method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify(data)
+        });
+        if(!response.ok) throw new Error('Falha ao salvar medições.');
+        window.location.href=base+'reducao/'+encodeURIComponent(dirname);
+    } catch(err) {window.alert(err.message);} 
 }

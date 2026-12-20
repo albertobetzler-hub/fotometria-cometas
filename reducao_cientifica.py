@@ -126,15 +126,15 @@ def processar(table, datadir):
         s_v_total = bv[bv.tipo == 'src'].reset_index(drop=True)
         s_v = s_v_total.copy()
         o_v = bv[bv.tipo == 'obj'].reset_index(drop=True)
-        if len(s_v) < 4 or len(o_v) != 1:
-            raise ValueError(f'Exposição {i+1}: exige >=4 estrelas de referência e exatamente 1 cometa por banda.')
+        if len(s_v) < 12 or len(o_v) != 1:
+            raise ValueError(f'Exposição {i+1}: exige >=12 estrelas de referência e exatamente 1 cometa por banda.')
         # Filtragem uniforme das mesmas estrelas; evitar alteração de ordem.
         k = pd.to_numeric(s_v.k, errors='coerce').to_numpy(float)
         j = pd.to_numeric(s_v.j, errors='coerce').to_numpy(float)
         valid = np.isfinite(j-k) & ((j-k) > -.1) & ((j-k) < 1.)
         s_v = s_v.loc[valid].reset_index(drop=True)
-        if len(s_v) < 4:
-            raise ValueError('Menos de 4 estrelas com J-K entre -0,1 e 1,0.')
+        if len(s_v) < 12:
+            raise ValueError('Menos de 12 estrelas com J-K entre -0,1 e 1,0.')
         std = _transformar_2mass(pd.to_numeric(s_v.j).reset_index(drop=True), pd.to_numeric(s_v.k).reset_index(drop=True))
         std['B'] = std['V'] + std['B-V']
         std['R'] = std['V'] - std['V-R']

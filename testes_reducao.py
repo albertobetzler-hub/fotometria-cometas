@@ -67,6 +67,36 @@ class TesteReducao(unittest.TestCase):
         actual=processar(shuffled,d)['Resumo'].sort_values('grandeza').reset_index(drop=True)
         np.testing.assert_allclose(ref['media'],actual['media'],rtol=1e-6,atol=1e-6)
 
+    def test_menos_de_12_referencias(self):
+        table,d=self.dados('BV')
+        # Mantém só 11 estrelas nas duas bandas.
+        src=table[table.tipo=='src']
+        remove=src.groupby('banda',sort=False).tail(9).index
+        table=table.drop(remove)
+        with self.assertRaisesRegex(ValueError,'12 estrelas'):
+            processar(table,d)
+
+    def test_limite_12_aceito(self):
+        table,d=self.dados('VR')
+        src=table[table.tipo=='src']
+        remove=src.groupby('banda',sort=False).tail(8).index
+        table=table.drop(remove)
+        self.assertTrue(np.isfinite(processar(table,d)['Resumo']['media']).all())
+
+    def test_desequilibrio_arquivos(self):
+        table,d=self.dados('BVR')
+        d['fitsB'].append('b2.fit')
+        with self.assertRaisesRegex(ValueError,'número de imagens diferente'):
+            processar(table,d)
+
+    def test_limite_cor_e_minimo(self):
+        table,d=self.dados('BV')
+        # Tornar 9 referências inválidas pelo índice J-K.
+        bad=(table.tipo=='src') & (table.x<10+9*15)
+        table.loc[bad,'k']=table.loc[bad,'j']+0.3
+        with self.assertRaisesRegex(ValueError,'12 estrelas'):
+            processar(table,d)
+
     def test_sem_v(self):
         table,d=self.dados('BVR')
         d['fitsV']=[]

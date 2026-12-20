@@ -1,0 +1,112 @@
+"""Seleção semiautomática, independente da interface.
+
+SNR depende de ganho (e-/ADU); a ausência de ganho é sinalizada e não
+é silenciosamente interpretada como um ganho físico conhecido.
+"""
+import numpy as np
+from astropy.stats import sigma_clipped_stats
+from photutils.detection import DAOStarFinder
+from photutils.aperture import CircularAperture, aperture_photometry
+
+MIN_ESTRELAS = 12
+ALVO_ESTRELAS = 20
+SNR_MINIMO = 30.0
+JK_MINIMO = -0.1
+JK_MAXIMO = 1.0
+
+
+def medir_fluxo(img, x, y, r):
+    return float(aperture_photometry(img, CircularAperture((x, y), r))['aperture_sum'][0])
+
+
+def detectar_estrelas(img, raio, fwhm=3.0):
+    img = np.asarray(img, float)
+    if img.ndim != 2 or not np.all(np.isfinite(img)):
+        raise ValueError('Imagem FITS deve ser bidimensional e finita.')
+    _, med, sig = sigma_clipped_stats(img, sigma=3)
+    if not np.isfinite(sig) or sig <= 0:
+        raise ValueError('Não é possível estimar o ruído do céu.')
+    found = DAOStarFinder(fwhm=fwhm, threshold=5 * sig)(img - med)
+    if found is None:
+        return [], float(med), float(sig)
+    h, w = img.shape
+    margin = max(raio + 2, 2 * fwhm)
+    candidates = []
+    for star in found:
+        x, y = float(star['xcentroid']), float(star['ycentroid'])
+        peak = float(star['peak'])
+        if not (margin <= x < w-margin and margin <= y < h-margin):
+            continue
+        if not (np.isfinite(peak) and peak > 0):
+            continue
+        candidates.append({'x':x,'y':y,'peak':peak})
+    candidates.sort(key=lambda s: -s['peak'])
+    return candidates, float(med), float(sig)
+
+
+def selecionar_ceu(img, r, fontes, objeto, minimo=20, desejado=30):
+    """Regiões independentes, evitam fontes e objeto; rejeitam regiões anômalas."""
+    img = np.asarray(img, float)
+    h, w = img.shape
+    _, median, sigma = sigma_clipped_stats(img, sigma=3)
+    step = max(int(np.ceil(3*r)), 6)
+    forbidden = [(float(s['x']),float(s['y'])) for s in fontes]
+    if objeto is not None:
+        forbidden.append((float(objeto[0]),float(objeto[1])))
+    locations = []
+    values = []
+    for y in range(int(np.ceil(2*r)), h-int(np.ceil(2*r)), step):
+        for x in range(int(np.ceil(2*r)), w-int(np.ceil(2*r)), step):
+            if any((x-fx)**2+(y-fy)**2 < (3*r)**2 for fx,fy in forbidden):
+                continue
+            flux = medir_fluxo(img,x,y,r)
+            npix = np.pi*r*r
+            if abs(flux-npix*median) > 3 * max(1.,sigma) * np.sqrt(npix):
+                continue
+            locations.append((x,y))
+            values.append(flux)
+    if len(locations)<minimo:
+        raise ValueError(f'Céu: só {len(locations)} regiões adequadas; são necessárias {minimo}.')
+    # Espalhar espacialmente: amostrar posições igualmente ao longo do campo.
+    ids = np.linspace(0,len(locations)-1,min(desejado,len(locations)), dtype=int)
+    return [locations[int(i)] for i in ids]
+
+
+def snr_aproximado(flux_liquido, npix, sigma_ceu, ganho, ruido_leitura=0):
+    """Propaga ruído de fótons e fundo em unidades ADU; estimativa conservadora.
+
+    sigma_ceu é o desvio padrão por pixel do fundo e ganho em e-/ADU.
+    """
+    if not np.isfinite(ganho) or ganho<=0:
+        raise ValueError('Ganho eletrônico não disponível; não é possível aplicar SNR>=30.')
+    if flux_liquido <= 0:
+        return 0.0
+    var = flux_liquido/ganho + npix*sigma_ceu**2
+    # Se o desvio do céu já inclui ruído de leitura, não somar em duplicidade.
+    return float(flux_liquido/np.sqrt(var)) if var>0 else 0.
+
+
+def selecionar_equilibradas(candidatos, minimo=MIN_ESTRELAS, alvo=ALVO_ESTRELAS):
+    """Equilibra J-K sem extrapolar a faixa ou reduzir qualidade."""
+    accepted = [dict(c) for c in candidatos if all(np.isfinite(float(c.get(k,np.nan))) for k in ('j','k','snr'))
+                and JK_MINIMO<float(c['j'])-float(c['k'])<JK_MAXIMO and float(c['snr'])>=SNR_MINIMO]
+    if len(accepted)<minimo:
+        raise ValueError(f'Apenas {len(accepted)} estrelas cumprem J-K e SNR; mínimo {minimo}.')
+    for c in accepted:
+        c['jk']=float(c['j'])-float(c['k'])
+    # Dividir cor em quintis da faixa permitida; selecionar a melhor SNR por faixa.
+    bins=np.linspace(JK_MINIMO,JK_MAXIMO,6)
+    groups=[[] for _ in range(5)]
+    for c in accepted:
+        index=min(4,int(np.searchsorted(bins,c['jk'],side='right')-1))
+        groups[index].append(c)
+    for g in groups:
+        g.sort(key=lambda c:-float(c['snr']))
+    chosen=[]
+    while len(chosen)<min(alvo,len(accepted)) and any(groups):
+        for group in groups:
+            if group and len(chosen)<min(alvo,len(accepted)):
+                chosen.append(group.pop(0))
+    if np.ptp([c['jk'] for c in chosen])<0.2:
+        raise ValueError('Estrelas muito concentradas em J-K (amplitude < 0,20 mag).')
+    return chosen
