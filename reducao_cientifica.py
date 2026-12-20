@@ -101,6 +101,107 @@ def _regressao(x, y, nome):
                    'dp_jackknife_inclinacao': s_loo}, x, y, res
 
 
+
+def _modelos_transformacao(std, magnitudes):
+    """Mesmos pares (x,y) usados na calibração Gary original."""
+    v = magnitudes['fitsV']
+    Vi = std['V'].to_numpy(float)
+    bv = std['B-V'].to_numpy(float)
+    vr = std['V-R'].to_numpy(float)
+    modelos = {}
+    if 'fitsR' in magnitudes:
+        r = magnitudes['fitsR']
+        modelos['Tvr'] = (vr, v-r)
+        modelos['Tv'] = (vr, Vi-v)
+    if 'fitsB' in magnitudes:
+        b = magnitudes['fitsB']
+        modelos['Tbv'] = (bv, b-v)
+        if 'fitsR' not in magnitudes:
+            modelos['Tb'] = (bv, std['B'].to_numpy(float)-b)
+    return modelos
+
+
+def _filtrar_referencias_robusto(std, magnitudes, limiar=2.5, minimo=8, max_iter=3):
+    """Rejeição global pelas regressões, sem escolher estrelas pelas cores do objeto.
+
+    Usa a mesma máscara de referências em todos os coeficientes. Mantém o máximo
+    de estrelas com suporte; nenhum corte para amostras muito pequenas.
+    """
+    from warnings import catch_warnings, simplefilter
+    n = len(std)
+    ativos = np.ones(n, dtype=bool)
+    modelos = _modelos_transformacao(std, magnitudes)
+    detalhes = []
+    if n < minimo:
+        return ativos, detalhes
+    for rodada in range(max_iter):
+        candidatos = np.zeros(n, dtype=bool)
+        for tag, (xx, yy) in modelos.items():
+            x = np.asarray(xx, float)[ativos]
+            y = np.asarray(yy, float)[ativos]
+            if len(x) < minimo or np.ptp(x) < .05:
+                continue
+            try:
+                with catch_warnings():
+                    simplefilter('ignore')
+                    ajustado = sm.QuantReg(y, sm.add_constant(x)).fit(q=.5, max_iter=5000)
+                res = y - np.asarray(ajustado.predict(sm.add_constant(x)))
+            except (ValueError, np.linalg.LinAlgError):
+                continue
+            centro = float(np.median(res))
+            sigma = float(1.4826*np.median(np.abs(res-centro)))
+            if not np.isfinite(sigma) or sigma < 1e-8:
+                # Sem dispersão genuína, não rejeitar por resíduos numéricos.
+                continue
+            # Piso contra rejeição de diferenças desprezíveis. 2,5 MAD é
+            # um corte robusto, não uma exigência de SNR ou amplitude mínima.
+            corte = max(limiar*sigma, 0.03)
+            fora = np.abs(res-centro) > corte
+            candidatos[np.flatnonzero(ativos)[fora]] = True
+        n_rejeitar = int(np.sum(candidatos))
+        if n_rejeitar == 0:
+            break
+        # Não eliminar a amostra necessária à calibração.
+        if int(ativos.sum()) - n_rejeitar < minimo:
+            detalhes.append('Rejeição robusta interrompida: amostra insuficiente.')
+            break
+        ativos[candidatos] = False
+        detalhes.append(f'Iteração {rodada+1}: {n_rejeitar} referência(s) discrepante(s) removida(s).')
+    return ativos, detalhes
+
+
+def _diagnostico_ceu(df, exposicao, band):
+    """Avaliação não intrusiva; não modifica a subtração mediana do céu."""
+    sky = df[df.tipo == 'sky'].copy()
+    f = pd.to_numeric(sky.flux, errors='coerce').to_numpy(float)
+    f = f[np.isfinite(f)]
+    if len(f) < 3:
+        return None
+    med = float(np.median(f))
+    mad = float(1.4826*np.median(np.abs(f-med)))
+    desvio = float(np.std(f, ddof=1))
+    suspeitas = int(np.count_nonzero(np.abs(f-med)>3.5*mad)) if mad > 0 else 0
+    gradiente = np.nan
+    pos = sky[['x','y']].apply(pd.to_numeric, errors='coerce').to_numpy(float)
+    flux = pd.to_numeric(sky.flux, errors='coerce').to_numpy(float)
+    ok = np.isfinite(pos).all(axis=1) & np.isfinite(flux)
+    if np.count_nonzero(ok)>=6:
+        xy = pos[ok]; valores = flux[ok]
+        desenho = np.column_stack([np.ones(len(xy)), xy[:,0]-np.mean(xy[:,0]), xy[:,1]-np.mean(xy[:,1])])
+        try:
+            modelo = np.linalg.lstsq(desenho, valores, rcond=None)[0]
+            previsto = desenho @ modelo
+            gradiente = float(np.ptp(previsto))
+        except np.linalg.LinAlgError:
+            pass
+    alerta = ('Verificar céu: possível contaminação ou gradiente.'
+              if suspeitas > 0 or (np.isfinite(gradiente) and gradiente > max(3*mad, .03*abs(med)))
+              else '')
+    return {'exposicao':exposicao,'filtro':band,'n_regioes':len(f),
+            'ceu_mediano_ADU':med,'dp_regioes_ADU':desvio,
+            'dispersao_relativa_pct':100*desvio/abs(med) if med else np.nan,
+            'regioes_suspeitas':suspeitas,'gradiente_estimado_ADU':gradiente,'alerta':alerta}
+
 def _stats(values):
     a = np.asarray(values, float)
     a = a[np.isfinite(a)]
@@ -132,11 +233,18 @@ def processar(table, datadir):
     residuos = []
     resumo = []
     alertas = []
+    diagnosticos_ceu = []
     for i in range(n):
         names = {key: datadir[key][i] for key in BANDAS if datadir[key]}
         grouped = {key: _medidas_banda(table, key, filename) for key, filename in names.items()}
         for key, df in grouped.items():
             medidas.append(df.assign(exposicao=i+1, filtro=key))
+            diag = _diagnostico_ceu(df, i+1, key)
+            if diag:
+                diagnosticos_ceu.append(diag)
+                if diag['alerta']:
+                    alertas.append({'exposicao':i+1,'nivel':'Atenção',
+                                    'mensagem':f"{key}: {diag['alerta']}"})
         # A mesma referência deve existir e ser corretamente identificada entre filtros.
         bv = grouped['fitsV']
         s_v_total = bv[bv.tipo == 'src'].reset_index(drop=True)
@@ -162,11 +270,28 @@ def processar(table, datadir):
         std = _transformar_2mass(pd.to_numeric(s_v.j).reset_index(drop=True), pd.to_numeric(s_v.k).reset_index(drop=True))
         std['B'] = std['V'] + std['B-V']
         std['R'] = std['V'] - std['V-R']
+        # Um único conjunto de estrelas é usado nos coeficientes e nas
+        # estimativas finais. Recalcular os ajustes após exclusão robusta.
+        mags = {'fitsV': s_v.m_inst.to_numpy(float)}
+        for band in ('fitsB','fitsR'):
+            if band in grouped:
+                mags[band] = alinhadas[band].loc[valid,'m_inst'].to_numpy(float)
+        mascara_robusta, detalhes_rejeicao = _filtrar_referencias_robusto(std, mags)
+        removidas = int(np.sum(~mascara_robusta))
+        if removidas:
+            alertas.append({'exposicao':i+1,'nivel':'Informativo',
+                            'mensagem':f'{removidas} estrelas discrepantes removidas; coeficientes recalculados.'})
+        for detalhe in detalhes_rejeicao:
+            if 'interrompida' in detalhe:
+                alertas.append({'exposicao':i+1,'nivel':'Atenção','mensagem':detalhe})
+        # Registrar quais estrelas foram usadas, sem esconder excluídas.
+        std = std.loc[mascara_robusta].reset_index(drop=True)
+        s_v = s_v.loc[mascara_robusta].reset_index(drop=True)
         s = {'fitsV': s_v}
         o = {'fitsV': o_v}
         for band in ('fitsB', 'fitsR'):
             if band in grouped:
-                s[band] = alinhadas[band].loc[valid].reset_index(drop=True)
+                s[band] = alinhadas[band].loc[valid].reset_index(drop=True).loc[mascara_robusta].reset_index(drop=True)
                 o[band] = grouped[band][grouped[band].tipo=='obj'].reset_index(drop=True)
         v = s_v.m_inst.to_numpy(float)
         vo = float(o_v.m_inst.iloc[0])
@@ -222,4 +347,5 @@ def processar(table, datadir):
     return {'Alertas':pd.DataFrame(alertas), 'Resumo':pd.DataFrame(resumo), 'Estimativas':pd.DataFrame(estimativas),
             'Coeficientes':pd.DataFrame(coeficientes), 'Residuos':pd.DataFrame(residuos),
             'Referencias':pd.concat(referencias,ignore_index=True),
+            'DiagnosticoCeu':pd.DataFrame(diagnosticos_ceu),
             'Medicoes':pd.concat(medidas,ignore_index=True)}
