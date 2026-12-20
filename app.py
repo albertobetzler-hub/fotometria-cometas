@@ -310,10 +310,14 @@ def plotfits(dirname):
     reduzir.js_on_click(CustomJS(args=dict(source=source,base=request.url_root, dirname=dirname), code='''
     salvar_e_reduzir(source,base,dirname);
     '''))
+    diagnosticar = Button(label='Baixar diagnóstico', button_type='default')
+    diagnosticar.js_on_click(CustomJS(args=dict(source=source,base=request.url_root, dirname=dirname), code='''
+    salvar_e_reduzir(source,base,dirname,true);
+    '''))
     print("URL: ", f"{request.url_root}reducao/{dirname}")
     div, script = components(row(column(contrast,spinner,radio_title,radio_group, reset,copiar,auto,salvar, width=300),\
         column(graficos, tabela, sizing_mode='scale_width'),\
-        column(text1,apikey_input,text2,seletor,text3,send_astrometry,ganho_input,movimento,text4, reduzir, width=200)))
+        column(text1,apikey_input,text2,seletor,text3,send_astrometry,ganho_input,movimento,text4, reduzir, diagnosticar, width=200)))
 
     return render_template('plot.html', the_div=div, the_script=script,filename=dirdata['name'],bokeh=ver)
 
@@ -995,6 +999,36 @@ def reducao(dirname):
             with open(diagnostico,encoding='utf-8') as diagnostico_file:
                 info = json.load(diagnostico_file)
             resultado['Selecao'] = pd.DataFrame([{'criterio':key,'quantidade':value} for key,value in info.items()])
+        # Diagnóstico opcional e separado. Não altera as equações, as máscaras,
+        # os coeficientes nem o Excel simplificado entregue por padrão.
+        if request.args.get('diagnostico') == '1':
+            from io import BytesIO
+            from zipfile import ZipFile, ZIP_DEFLATED
+            saidas = BytesIO()
+            referencias = resultado['Referencias'].copy()
+            # Índice preservado da ordem de registro das estimativas por estrela.
+            referencias['indice_estrela'] = referencias.groupby('exposicao').cumcount() + 1
+            estimativas = resultado['Estimativas'].pivot_table(
+                index=['exposicao','indice_estrela'],
+                columns='grandeza', values='estimativa_mag', aggfunc='first'
+            ).reset_index()
+            referencias = referencias.merge(
+                estimativas, how='left', on=['exposicao','indice_estrela'],
+                suffixes=('', '_objeto')
+            )
+            with ZipFile(saidas, 'w', ZIP_DEFLATED) as arquivo_zip:
+                for nome, quadro in (
+                    ('01_referencias_e_estimativas.csv', referencias),
+                    ('02_coeficientes.csv', resultado['Coeficientes']),
+                    ('03_residuos.csv', resultado['Residuos']),
+                    ('04_resumo.csv', resultado['Resumo']),
+                    ('05_medicoes.csv', resultado['Medicoes']),
+                    ('06_alertas.csv', resultado['Alertas']),
+                ):
+                    arquivo_zip.writestr(nome, quadro.to_csv(index=False).encode('utf-8-sig'))
+            saidas.seek(0)
+            return send_file(saidas, mimetype='application/zip', as_attachment=True,
+                             download_name='diagnostico_fotometria.zip')
         # Arquivo de entrega: somente JD, V, B-V, V-R e dispersões.
         # As tabelas diagnósticas continuam calculadas internamente.
         from astropy.time import Time

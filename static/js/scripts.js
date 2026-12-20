@@ -482,7 +482,7 @@ async function selecionar_automaticamente(source, ref, ganho, movimento) {
 }
 
 
-async function salvar_e_reduzir(source, base, dirname) {
+async function salvar_e_reduzir(source, base, dirname, diagnostico=false) {
     const data=make_entry(source.data);
     if(!data.x.length) {window.alert('Marque o objeto e selecione estrelas e céu.');return;}
     try {
@@ -491,6 +491,6 @@ async function salvar_e_reduzir(source, base, dirname) {
             body:JSON.stringify(data)
         });
         if(!response.ok) throw new Error('Falha ao salvar medições.');
-        window.location.href=base+'reducao/'+encodeURIComponent(dirname);
+        window.location.href=base+'reducao/'+encodeURIComponent(dirname)+(diagnostico?'?diagnostico=1':'');
     } catch(err) {window.alert(err.message);} 
 }
