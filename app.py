@@ -522,12 +522,35 @@ def astrometrysolve(dirname,filename):
         return make_response(jsonify({'message': 'NO'}),200)
 
 
+def _coluna_numerica_catalogo(coluna):
+    """Converte colunas Astropy (incluindo máscaras/strings) em floats com NaN.
+
+    Valores faltantes do 2MASS não devem entrar em funções numéricas ou WCS.
+    """
+    import numpy as _np
+    out = _np.empty(len(coluna), dtype=float)
+    out.fill(_np.nan)
+    mascara = _np.ma.getmaskarray(coluna)
+    for i, valor in enumerate(coluna):
+        if mascara[i]:
+            continue
+        try:
+            x = float(valor)
+            if _np.isfinite(x):
+                out[i] = x
+        except (ValueError, TypeError, OverflowError):
+            continue
+    return out
+
+
 @app.route('/selecionar_automaticamente',methods=['POST'])
 def selecionar_automaticamente():
     """Detecta e mede referências uma única vez, reutilizando posições em FITS alinhados."""
     import astropy.units as u
+    etapa = 'leitura da requisição'
     try:
         req=request.get_json(force=True)
+        etapa = 'carregamento da sessão'
         pasta=session.get('pathname')
         if not pasta:
             return jsonify(erro='Sessão não inicializada.'),400
@@ -564,6 +587,7 @@ def selecionar_automaticamente():
                 if len(marca)!=1:
                     return jsonify(erro=f'Objeto móvel: marque o optocentro na imagem V {indice+1} ({arquivo_v}).'),400
                 posicoes[indice]=(float(marca[0]['x']),float(marca[0]['y']))
+        etapa = 'detecção de estrelas na referência'
         candidates, bg, noise = detectar_estrelas(img,r)
         if not candidates:
             return jsonify(erro='Nenhuma estrela detectada na imagem de referência.'),400
@@ -571,15 +595,31 @@ def selecionar_automaticamente():
         h,ww=img.shape
         center=w.pixel_to_world(ww/2,h/2)
         corners=w.pixel_to_world(np.array([0.,float(ww),0.,float(ww)]),np.array([0.,0.,float(h),float(h)]))
-        radius=max(center.separation(corners).to(u.deg)) + 10*u.arcsec
+        separacoes = np.asarray(center.separation(corners).to_value(u.deg), dtype=float)
+        if not np.isfinite(separacoes).all():
+            return jsonify(erro='WCS inválido: cantos da imagem não possuem coordenadas finitas.'),400
+        radius = (float(np.max(separacoes)) + 10/3600.) * u.deg
+        etapa = 'consulta ao catálogo 2MASS'
         catalog=Irsa.query_region(center,catalog='fp_psc',spatial='Cone',radius=radius)
         if catalog is None or len(catalog)==0:
             return jsonify(erro='Nenhuma fonte 2MASS encontrada no campo.'),400
-        csky=SkyCoord(ra=np.asarray(catalog['ra'],float)*u.deg,dec=np.asarray(catalog['dec'],float)*u.deg)
+        etapa = 'conversão numérica das colunas 2MASS'
+        ra_cat = _coluna_numerica_catalogo(catalog['ra'])
+        dec_cat = _coluna_numerica_catalogo(catalog['dec'])
+        j_cat = _coluna_numerica_catalogo(catalog['j_m'])
+        k_cat = _coluna_numerica_catalogo(catalog['k_m'])
+        valido_cat = (np.isfinite(ra_cat) & np.isfinite(dec_cat)
+                      & np.isfinite(j_cat) & np.isfinite(k_cat)
+                      & ((j_cat-k_cat)>-.1) & ((j_cat-k_cat)<1.))
+        if not np.any(valido_cat):
+            return jsonify(erro='2MASS consultado, mas sem fontes com J, K e coordenadas válidos no intervalo de cor.'),400
+        indices_cat=np.flatnonzero(valido_cat)
+        csky=SkyCoord(ra=ra_cat[indices_cat]*u.deg,dec=dec_cat[indices_cat]*u.deg)
         # É necessário usar a mesma seleção para TODOS os filtros e tempos.
         series=[]
         with open(os.path.join(pasta,'data.json')) as fh:
             names=json.load(fh)
+        etapa = 'leitura das imagens e verificação do ganho eletrônico'
         for fil in BANDAS:
             for filename in names[fil]:
                 bandkey=f'{fil}:{filename}'
@@ -599,6 +639,7 @@ def selecionar_automaticamente():
                 try: sat=float(sat) if sat is not None else None
                 except (ValueError,TypeError): sat=None
                 series.append((bandkey,a,float(med),float(sig),gain,sat))
+        etapa = 'associação astrométrica e cálculo de SNR das estrelas'
         candidates0=[]
         used_catalog=set()
         used_xy=[]
@@ -608,12 +649,9 @@ def selecionar_automaticamente():
             if any(np.hypot(x-px,y-py)<max(3*r,6) for px,py in used_xy):continue
             ra,dec=w.all_pix2world(x,y,0)
             match,sep,_=match_coordinates_sky(SkyCoord(ra=ra*u.deg,dec=dec*u.deg),csky)
-            ix=int(match)
+            ix=int(indices_cat[int(match)])
             if sep>2*u.arcsec or ix in used_catalog:continue
-            try:
-                j,k=float(catalog['j_m'][ix]),float(catalog['k_m'][ix])
-            except (ValueError,TypeError):continue
-            if not(np.isfinite(j) and np.isfinite(k) and -.1<j-k<1.):continue
+            j,k=float(j_cat[ix]),float(k_cat[ix])
             # Verifica saturação por cabeçalho quando disponível.
             measurements={}
             snrs=[]
@@ -631,7 +669,9 @@ def selecionar_automaticamente():
             used_catalog.add(ix)
             used_xy.append((x,y))
             candidates0.append(dict(x=x,y=y,ra=ra,dec=dec,j=j,k=k,snr=min(snrs),fluxes=measurements))
+        etapa = 'seleção equilibrada de estrelas válidas'
         selected=selecionar_equilibradas(candidates0)
+        etapa = 'seleção das regiões de céu'
         sky=selecionar_ceu(img,r,candidates,obj)
         # Evitar regiões contaminadas em qualquer banda, não apenas na referência.
         sky_validas=[]
@@ -645,6 +685,7 @@ def selecionar_automaticamente():
         sky=sky_validas
         if len(sky)<12:
             return jsonify(erro=f'Apenas {len(sky)} regiões de céu válidas em todas as bandas; são necessárias pelo menos 12.'),400
+        etapa = 'montagem das medições para a tabela'
         rows=[]
         for bandkey,a,med,sig,gain,sat in series:
             filename=bandkey.split(':',1)[1]
@@ -659,10 +700,11 @@ def selecionar_automaticamente():
                 rows.append(dict(banda=bandkey,tipo='sky',x=x,y=y,ra=None,dec=None,j=None,k=None,flux=medir_fluxo(a,x,y,r),colors='blue',sid=f'sky{i+1}'))
         return jsonify(linhas=rows,estrelas=len(selected),ceu=len(sky),imagens=len(series))
     except (ValueError,KeyError,TypeError,IndexError,OSError) as exc:
-        return jsonify(erro=str(exc)),400
+        app.logger.exception('Falha na seleção automática durante: %s', etapa)
+        return jsonify(erro=f'{etapa}: {str(exc)}'),400
     except Exception as exc:
-        app.logger.exception('Falha na seleção automática')
-        return jsonify(erro=f'Falha na detecção ou no catálogo: {type(exc).__name__}. Consulte os logs.'),502
+        app.logger.exception('Falha na seleção automática durante: %s', etapa)
+        return jsonify(erro=f'{etapa}: {type(exc).__name__}: {str(exc)}'),502
 
 
 @app.route("/resultado", methods=["POST"])
@@ -786,3 +828,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
