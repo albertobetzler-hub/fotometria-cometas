@@ -436,44 +436,73 @@ def recalc_fluxes():
     return res
 
 
-def centralizar(img, banda, cx, cy):
-    """Refina o optocentro dentro da abertura de raio configurado pelo usuário.
+def _centroide_local(img, cx, cy, raio, verificar_vizinhas=False):
+    """Centroide por FITS, limitado ao círculo em torno da estimativa inicial.
 
-    O clique é a estimativa inicial; o cálculo utiliza somente os pixels
-    internos ao círculo desse raio. Se não houver sinal confiável ou ocorrer
-    deslocamento excessivo, preserva a posição indicada pelo observador.
+    Retorna (x, y, confiavel). Não altera a fotometria, o catálogo nem o raio.
+    Uma detecção inconclusiva NÃO é apresentada como centroide confirmado.
     """
-    from photutils.centroids import centroid_com
-    cx, cy = float(cx), float(cy)
-    r = float(session.get('r', 8))
-    if not (np.isfinite(cx) and np.isfinite(cy) and np.isfinite(r) and r > 0):
-        return cx, cy
-    h, w = img.shape
-    half = int(np.ceil(r))
-    x1, x2 = max(0, int(np.floor(cx))-half), min(w, int(np.floor(cx))+half+2)
-    y1, y2 = max(0, int(np.floor(cy))-half), min(h, int(np.floor(cy))+half+2)
-    cut = np.asarray(img[y1:y2, x1:x2], dtype=float)
-    if cut.size < 9:
-        return cx, cy
+    cx, cy, r = float(cx), float(cy), float(raio)
+    if not np.isfinite([cx, cy, r]).all() or r <= 0:
+        return cx, cy, False
+    a = np.asarray(img, dtype=float)
+    if a.ndim != 2:
+        return cx, cy, False
+    h, w = a.shape
+    half = int(np.ceil(r)) + 1
+    x1, x2 = max(0, int(np.floor(cx)) - half), min(w, int(np.floor(cx)) + half + 2)
+    y1, y2 = max(0, int(np.floor(cy)) - half), min(h, int(np.floor(cy)) + half + 2)
+    cut = a[y1:y2, x1:x2]
     yy, xx = np.mgrid[y1:y2, x1:x2]
-    inside = (xx-cx)**2 + (yy-cy)**2 <= r*r
-    valid = inside & np.isfinite(cut)
-    if valid.sum() < 3:
-        return cx, cy
-    # Remove o nível local de fundo antes de estimar o centro de luz.
-    background = float(np.median(cut[valid]))
-    signal = np.where(valid, np.maximum(np.nan_to_num(cut-background, nan=0.0), 0.0), 0.0)
-    if signal.sum() <= 0:
-        return cx, cy
-    # Centro de massa, sem olhar fora da abertura selecionada.
-    px, py = centroid_com(signal)
-    nx, ny = x1+float(px), y1+float(py)
-    if not (np.isfinite(nx) and np.isfinite(ny)):
-        return cx, cy
-    # Evita que uma fonte vizinha capture a abertura.
-    if np.hypot(nx-cx, ny-cy) > r/2:
-        return cx, cy
-    return nx, ny
+    dist2 = (xx - cx)**2 + (yy - cy)**2
+    mask = (dist2 <= r*r) & np.isfinite(cut)
+    if mask.sum() < 9:
+        return cx, cy, False
+    # Mediana da periferia da própria janela de procura: apenas para
+    # centralização; o cálculo científico do céu permanece inalterado.
+    outer = mask & (dist2 >= (0.65*r)**2)
+    background_pixels = cut[outer] if outer.sum() >= 6 else cut[mask]
+    background = float(np.median(background_pixels))
+    noise = 1.4826 * float(np.median(np.abs(background_pixels - background)))
+    # Pesos não negativos impedem que flutuações negativas atraiam o centroide.
+    signal = np.where(mask, np.maximum(cut - background, 0.0), 0.0)
+    signal[~np.isfinite(signal)] = 0.0
+    total = float(signal.sum())
+    if total <= 0:
+        return cx, cy, False
+    if verificar_vizinhas:
+        # Estrelas de referência devem ser fontes pontuais isoladas.
+        # Picos vizinhos de brilho comparável tornam o centroide ambíguo.
+        from scipy.ndimage import maximum_filter
+        maxima = (signal > 0) & mask & (signal == maximum_filter(signal, size=3))
+        if noise > 0:
+            maxima &= signal > 5.0*noise
+        peaks = np.argwhere(maxima)
+        if peaks.size:
+            peaks = sorted(peaks, key=lambda pos: -signal[pos[0], pos[1]])
+            major = peaks[0]
+            for secondary in peaks[1:]:
+                gap = np.hypot(float(major[1]-secondary[1]), float(major[0]-secondary[0]))
+                if gap >= 2.0 and signal[secondary[0],secondary[1]] >= .35*signal[major[0],major[1]]:
+                    return cx,cy,False
+    if noise > 0 and total < 3.0*noise*np.sqrt(mask.sum()):
+        return cx, cy, False
+    nx = float((xx * signal).sum()/total)
+    ny = float((yy * signal).sum()/total)
+    if not np.isfinite([nx,ny]).all():
+        return cx,cy,False
+    # Uma fonte vizinha não pode capturar a abertura por um salto grande.
+    if np.hypot(nx - cx, ny - cy) > 0.75*r:
+        return cx,cy,False
+    if not (r <= nx < w-r and r <= ny < h-r):
+        return cx,cy,False
+    return nx,ny,True
+
+
+def centralizar(img, banda, cx, cy):
+    """Mantém a assinatura existente, com centroide local independente."""
+    nx, ny, ok = _centroide_local(img, cx, cy, session.get('r', 8))
+    return (nx, ny) if ok else (float(cx), float(cy))
 
 
 def query_2MASS(ra,dec):
@@ -835,23 +864,30 @@ def selecionar_automaticamente():
             if np.hypot(x-obj[0],y-obj[1])<4*r:
                 counters['proximo_do_objeto']+=1;continue
             measurements={}
+            centers={}
             good=True
             for bandkey,a,med,sig,gain,sat in series:
                 etapa=f'medição da estrela 2MASS {cat_idx}, imagem {bandkey}'
+                # O DAOStarFinder define a estrela na imagem de referência.
+                # Nos demais FITS alinhados, essa posição é APENAS a semente.
+                mx,my,centro_valido=_centroide_local(a,x,y,r,verificar_vizinhas=True)
+                if not centro_valido:
+                    good=False;break
                 try:
-                    flux=float(medir_fluxo(a,x,y,r))
+                    flux=float(medir_fluxo(a,mx,my,r))
                     net=flux-sky_per_band[bandkey]
                 except (ValueError,TypeError,OverflowError):
                     good=False;break
                 if not(np.isfinite(flux) and np.isfinite(net) and net>0):
                     good=False;break
                 measurements[bandkey]=flux
+                centers[bandkey]=(mx,my)
             if not good:
                 counters['fluxo_invalido']+=1;continue
             selections.append(dict(x=x,y=y,ra=float(ra_cat[cat_idx]),
                 dec=float(dec_cat[cat_idx]),j=float(j_cat[cat_idx]),
                 k=float(k_cat[cat_idx]),peak=float(candidate.get('peak',0.)),
-                fluxes=measurements))
+                fluxes=measurements, centers=centers))
             counters['aceitas']+=1
         etapa='seleção final J-K'
         if not selections:
@@ -865,12 +901,17 @@ def selecionar_automaticamente():
         # Converter o retorno do WCS em escalares Python antes do JSON.
         # Astropy/NumPy podem devolver ndarrays mesmo para uma coordenada única.
         rows=[]
+        avisos_centroide=[]
         for bandkey,a,med,sig,gain,sat in series:
             filename=bandkey.split(':',1)[1]
             filtro=bandkey.split(':',1)[0]
             indice=dd[filtro].index(filename)
             inicio = sementes[bandkey] if movel else obj
-            ox,oy=centralizar(a,bandkey,*inicio)
+            ox,oy,centro_valido=_centroide_local(a,*inicio,r)
+            if not centro_valido:
+                # Sem inventar um centroide; preserva o clique e registra
+                # um alerta no relatório já existente.
+                avisos_centroide.append(f'{filename}: centroide do objeto inconclusivo; utilizada a posição inicial.')
             ora,odec=w.all_pix2world(float(ox),float(oy),0)
             ora=float(np.asarray(ora,dtype=float).item())
             odec=float(np.asarray(odec,dtype=float).item())
@@ -878,10 +919,10 @@ def selecionar_automaticamente():
                 raise ValueError(f'WCS não forneceu coordenadas válidas para {filename}.')
             rows.append(dict(banda=bandkey,tipo='obj',x=float(ox),y=float(oy),ra=ora,dec=odec,flux=float(medir_fluxo(a,ox,oy,r)),j=None,k=None,colors='red',sid='obj'))
             for i,c in enumerate(selected):
-                rows.append(dict(banda=bandkey,tipo='src',x=float(c['x']),y=float(c['y']),ra=float(c['ra']),dec=float(c['dec']),j=float(c['j']),k=float(c['k']),flux=float(c['fluxes'][bandkey]),colors='yellow',sid=f'src{i+1}'))
+                rows.append(dict(banda=bandkey,tipo='src',x=float(c['centers'][bandkey][0]),y=float(c['centers'][bandkey][1]),ra=float(c['ra']),dec=float(c['dec']),j=float(c['j']),k=float(c['k']),flux=float(c['fluxes'][bandkey]),colors='yellow',sid=f'src{i+1}'))
             for i,(x,y) in enumerate(sky):
                 rows.append(dict(banda=bandkey,tipo='sky',x=float(x),y=float(y),ra=None,dec=None,j=None,k=None,flux=float(medir_fluxo(a,x,y,r)),colors='blue',sid=f'sky{i+1}'))
-        avisos=[]
+        avisos=list(avisos_centroide)
         if catalogo_possivelmente_truncado:
             avisos.append('Consulta 2MASS atingiu 50.000 fontes; a cobertura do campo pode estar incompleta.')
         # Verificar cobertura espacial, sem descartar estrelas validas e sem bloquear a reducao.
