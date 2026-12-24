@@ -365,9 +365,9 @@ def copiar_marcacoes():
                         raise ValueError('coordenadas não finitas')
                     if marcado['tipo'] == 'src':
                         xref, yref = x, y
-                        x, y = centralizar(imagem, banda, x, y)
+                        x, y, centro_valido = _centroide_estrela(imagem, x, y, raio)
                         # Caso a busca local não seja confiável, preservar a posição inicial.
-                        if not np.isfinite(x) or not np.isfinite(y) or np.hypot(x-xref,y-yref) > 5:
+                        if not centro_valido or not np.isfinite(x) or not np.isfinite(y) or np.hypot(x-xref,y-yref) > 5:
                             x, y = xref, yref
                     if not (raio <= x < largura-raio and raio <= y < altura-raio):
                         continue  # região não utilizável nesta banda; não bloquear as demais
@@ -499,6 +499,64 @@ def _centroide_local(img, cx, cy, raio, verificar_vizinhas=False):
     return nx,ny,True
 
 
+def _centroide_estrela(img, cx, cy, raio):
+    """Refina uma fonte pontual perto da semente, sem alargar a janela
+    de centralização quando a abertura fotométrica aumenta.
+    Retorna (x, y, confiavel). Não altera o raio nem mede o fluxo.
+    """
+    from scipy.ndimage import gaussian_filter, maximum_filter
+
+    cx, cy, r = float(cx), float(cy), float(raio)
+    if not np.isfinite([cx, cy, r]).all() or r <= 0:
+        return cx, cy, False
+    a = np.asarray(img, dtype=float)
+    if a.ndim != 2:
+        return cx, cy, False
+    h, w = a.shape
+    ix, iy = int(round(cx)), int(round(cy))
+    if not (9 <= ix < w-9 and 9 <= iy < h-9):
+        return cx, cy, False
+
+    # Janela para estimar exclusivamente o fundo local da centralização.
+    # Isso NÃO modifica as regiões de céu usadas na fotometria.
+    z = a[iy-8:iy+9, ix-8:ix+9]
+    if not np.isfinite(z).all():
+        return cx, cy, False
+    yy, xx = np.mgrid[-8:9, -8:9]
+    outer = xx**2 + yy**2 >= 6**2
+    bg = float(np.median(z[outer]))
+    sig = max(1., 1.4826 * float(np.median(np.abs(z[outer] - bg))))
+
+    # Nos FITS alinhados, a posição da referência é uma semente precisa.
+    # Identificar o pico significativo mais próximo, sem saltar para outra estrela.
+    smooth = gaussian_filter(z-bg, .8)
+    dist = np.hypot(xx+ix-cx, yy+iy-cy)
+    max_shift = min(3., r)
+    peaks = np.argwhere((smooth == maximum_filter(smooth, 3))
+                        & (smooth > 3*sig) & (dist <= max_shift))
+    if not len(peaks):
+        return cx, cy, False
+    py, px = min(peaks, key=lambda ij: (dist[ij[0], ij[1]], -smooth[ij[0], ij[1]]))
+    X, Y = ix+int(px)-8, iy+int(py)-8
+    if z[py, px]-bg < 4*sig:
+        return cx, cy, False
+
+    # Centrar pelo núcleo estelar: janela de 4 px, independente do raio
+    # fotométrico, com supressão das flutuações positivas do fundo de céu.
+    mask = (xx+ix-X)**2 + (yy+iy-Y)**2 <= 4**2
+    wt = np.where(mask, np.maximum(z-bg-1.5*sig, 0), 0)
+    total = float(wt.sum())
+    if total <= 0:
+        return cx, cy, False
+    nx = float((wt*(xx+ix)).sum()/total)
+    ny = float((wt*(yy+iy)).sum()/total)
+    if np.hypot(nx-cx, ny-cy) > max_shift or np.hypot(nx-X, ny-Y) > 1.5:
+        return cx, cy, False
+    if not (r <= nx < w-r and r <= ny < h-r):
+        return cx, cy, False
+    return nx, ny, True
+
+
 def centralizar(img, banda, cx, cy):
     """Mantém a assinatura existente, com centroide local independente."""
     nx, ny, ok = _centroide_local(img, cx, cy, session.get('r', 8))
@@ -540,7 +598,11 @@ def add_radec():
     img = fits.getdata(session['pathname']+fname)
 
     # Faz a fotometria de abertura
-    if not req['tipo'] == 'sky':
+    if req['tipo'] == 'src':
+        nx, ny, centro_valido = _centroide_estrela(img, req['x'], req['y'], session['r'])
+        if centro_valido:
+            req['x'], req['y'] = nx, ny
+    elif not req['tipo'] == 'sky':
         req['x'], req['y'] = centralizar(img,req['banda'],req['x'],req['y'])
     aperture = CircularAperture((req['x'],req['y']), session['r'])
     fluxes = aperture_photometry(img,aperture)
@@ -870,7 +932,7 @@ def selecionar_automaticamente():
                 etapa=f'medição da estrela 2MASS {cat_idx}, imagem {bandkey}'
                 # O DAOStarFinder define a estrela na imagem de referência.
                 # Nos demais FITS alinhados, essa posição é APENAS a semente.
-                mx,my,centro_valido=_centroide_local(a,x,y,r,verificar_vizinhas=True)
+                mx,my,centro_valido=_centroide_estrela(a,x,y,r)
                 if not centro_valido:
                     good=False;break
                 try:
