@@ -628,6 +628,8 @@ def add_radec():
 
 def solveplateastrometry(key,data=None,filepath=None):
     ast = AstrometryNet()
+    ast.URL = "https://nova.astrometry.net"
+    ast.API_URL = "https://nova.astrometry.net/api"
     ast.api_key = key
 
     try_again = True
