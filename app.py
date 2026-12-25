@@ -276,7 +276,7 @@ def plotfits(dirname):
     seletor = Select(title='Escolha a imagem de referência', value='fitsV:'+dirdata['fitsV'][0], options=[*session['stats'].keys()])
 
     text3 = Div(text='3. Clique abaixo pra requisitar a correção WCS')
-    send_astrometry = Toggle(label='Solução de placa', disabled=celestial)
+    send_astrometry = Toggle(label='Solução de placa', disabled=False)
     send_astrometry.js_on_click(CustomJS(args=dict(key=apikey_input, source=source, selected=seletor), code='''
     send_astrometry(cb_obj,key,source,selected);
     '''))
