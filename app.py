@@ -250,9 +250,11 @@ def plotfits(dirname):
     LABELS = ['obj','src','sky']
     radio_group = RadioGroup(labels=LABELS, active=0)
 
+    movimento = Select(title='Comportamento do objeto', value='fixo', options=[('fixo','Fixo na imagem'),('movel','Móvel entre exposições')])
+
     # # Evento de mudança da tabela de table, para inserir table padrão nas colunas inalteradas
-    source.js_on_change('change:data', CustomJS(args=dict(radio=radio_group, graficos=graficos), code='''
-    source_onchange(cb_obj, radio, graficos);
+    source.js_on_change('change:data', CustomJS(args=dict(radio=radio_group, graficos=graficos, movimento=movimento), code='''
+    source_onchange(cb_obj, radio, graficos, movimento);
     '''))
     
     # Se a aba de destino ainda não tem referências manuais, copie automaticamente
@@ -282,7 +284,6 @@ def plotfits(dirname):
     '''))
 
     ganho_input = TextInput(title='Ganho e-/ADU (opcional, se não constar nos FITS)', placeholder='Ex.: 1.5')
-    movimento = Select(title='Comportamento do objeto', value='fixo', options=[('fixo','Fixo na imagem'),('movel','Móvel entre exposições')])
 
     # o Botão de salvar irá enviar um json para o servidor que irá ler e fazer os procedimentos posteriores
     text4 = Div(text='4. Salve a tabela de table clicando em salvar.')
