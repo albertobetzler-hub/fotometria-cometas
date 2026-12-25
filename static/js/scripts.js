@@ -42,6 +42,10 @@ function radius_onchange(cb_obj,source,tabs) {
     })
     .catch(function (error) {
         console.log("Fetch error: " + error);
+            cb_obj.label = 'Solução de placa (erro)';
+            cb_obj.disabled = false;
+            cb_obj.active = false;
+            cb_obj.change.emit();
     });
 
 }
@@ -113,8 +117,7 @@ function source_onchange(cb_obj, radio=null, graficos=null) {
         })
         .then(function (response) {
             if (response.status !== 200) {
-                console.log(`Looks like there was a problem. Status code: ${response.status}`);
-                return;
+                throw new Error(`HTTP ${response.status}`);
             }
             response.json().then(function (table) {
                 data['tipo'][n-1] = table['tipo'];
@@ -254,14 +257,9 @@ function send_astrometry(cb_obj, key, source, selected) {
     const url = window.origin + '/astrometry_net/'+name
     console.log(url)
 
-    if(key.value==='') {
-        cb_obj.label = 'Solução de placa do astrometry.net (sem chave)'
-        cb_obj.active = false
-        cb_obj.change.emit()
-    }
-    else {
+    {
         cb_obj.disabled = true
-        cb_obj.label = 'Solução de placa do astrometry.net (aguarde...)'
+        cb_obj.label = 'Solução de placa (aguarde...)'
         cb_obj.change.emit()
         fetch(url, {
             method: "POST",
@@ -274,18 +272,18 @@ function send_astrometry(cb_obj, key, source, selected) {
         })
         .then(function (response) {
             if (response.status !== 200) {
-                console.log(`Looks like there was a problem. Status code: ${response.status}`);
-                return;
+                throw new Error(`HTTP ${response.status}`);
             }
             response.json().then(function (data) {
                 console.log(data)
-                if(data['message']==='NO') {
-                    cb_obj.label = 'Solução de placa do astrometry.net (erro)'
+                if(data['message']!=='OK') {
+                    cb_obj.label = 'Solução de placa (erro)'
+                    cb_obj.active = false
                     cb_obj.disabled = false
                     cb_obj.change.emit()
                 }
                 else {
-                    cb_obj.label = 'Solução de placa do astrometry.net (concluído)'
+                    cb_obj.label = 'Solução de placa (concluído)'
                     cb_obj.disabled = true
                     cb_obj.change.emit()
                 }

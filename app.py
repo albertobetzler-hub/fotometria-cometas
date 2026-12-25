@@ -268,15 +268,15 @@ def plotfits(dirname):
     '''))
 
     # Coluna de requisição
-    text1 = Div(text='<b>Instruções:</b><p>1. Digite a chave do Astrometry.net')
+    text1 = Div(text='<b>Instruções:</b><p>1. Chave do Astrometry.net (opcional, para contingência)')
     apikey_input = TextInput(title='Apikey do Astrometry.net', placeholder='digite a chave aqui')
 
-    text2 = Div(text='''<p>2. Selecione qual imagem será usada como referência para o\
-                astrometry.net e para o cálculo das coordenadas celestes</p>''')
+    text2 = Div(text='''<p>2. Selecione qual imagem será usada como referência para a\
+                solução astrométrica e para o cálculo das coordenadas celestes</p>''')
     seletor = Select(title='Escolha a imagem de referência', value='fitsV:'+dirdata['fitsV'][0], options=[*session['stats'].keys()])
 
     text3 = Div(text='3. Clique abaixo pra requisitar a correção WCS')
-    send_astrometry = Toggle(label='Solução de placa do astrometry.net', disabled=celestial)
+    send_astrometry = Toggle(label='Solução de placa', disabled=celestial)
     send_astrometry.js_on_click(CustomJS(args=dict(key=apikey_input, source=source, selected=seletor), code='''
     send_astrometry(cb_obj,key,source,selected);
     '''))
@@ -520,7 +520,7 @@ def add_radec():
     # Pega as coordenadas celestes se houver correção
     w = WCS(fits.getheader(session['wcs']))
     if w.has_celestial:
-        ra, dec = w.wcs_pix2world([(req['x'],req['y'])],0)[0]
+        ra, dec = w.all_pix2world([(req['x'],req['y'])],0)[0]
         req['ra'] = ra
         req['dec'] = dec
         if req['tipo'] == 'src':
@@ -535,87 +535,88 @@ def add_radec():
     return make_response(jsonify(req), 200)
 
 
+def _valid_wcs(header, width, height):
+    try:
+        w = WCS(header)
+        points = np.array([[0., 0.], [width-1., height-1.], [(width-1)/2, (height-1)/2]])
+        return (w.has_celestial and np.isfinite(w.all_pix2world(points, 0)).all()
+                and np.isfinite(w.pixel_scale_matrix).all()
+                and abs(np.linalg.det(w.pixel_scale_matrix)) > 0)
+    except Exception:
+        return False
+
+
+def solve_skysolver(filepath):
+    import requests
+    if os.path.getsize(filepath) > 20 * 1024 * 1024:
+        return None
+    with open(filepath, 'rb') as f:
+        image = base64.b64encode(f.read()).decode('ascii')
+    response = requests.post('https://skysolver.app/api/v1/solve/image',
+                             json={'image': image, 'time_limit_ms': 12000},
+                             timeout=(5, 25))
+    response.raise_for_status()
+    result = response.json()
+    if not result.get('solved') or not result.get('fits_header'):
+        return None
+    h = fits.getheader(filepath)
+    if (result.get('width'), result.get('height')) != (h['NAXIS1'], h['NAXIS2']):
+        return None
+    raw = result['fits_header']
+    header = fits.Header.fromstring(raw, sep='\n' if '\n' in raw else '')
+    if not _valid_wcs(header, h['NAXIS1'], h['NAXIS2']):
+        return None
+    app.logger.warning('SkySolver: %s', result.get('stats'))
+    return header
+
+
 def solveplateastrometry(key,data=None,filepath=None):
     ast = AstrometryNet()
     ast.api_key = key
-
-    try_again = True
-    submission_id = None
-    wcs_header = {}
-
-    while try_again:
-        try:
-            if not submission_id:
-                if data is None:
-                    print("Requisitando com upload da imagem: ", filepath)
-                    wcs_header = ast.solve_from_image(filepath, force_image_upload=True,
-                                 submission_id=submission_id, solve_timeout=120)
-                    print('Com imagem\n',wcs_header)
-                elif isinstance(data,pd.DataFrame) and isinstance(filepath,str):
-                    print(data)
-                    with fits.open(filepath) as f:
-                        h, w = f[0].data.shape
-                    wcs_header = ast.solve_from_source_list(data['x'], data['y'],
-                                 submission_id=submission_id, image_width=w, image_height=h,
-                                 solve_timeout=120)
-                    print('Com table\n',wcs_header)
-            else:
-                wcs_header = ast.monitor_submission(submission_id,
-                                 solve_timeout=120)
-                print('Buscando algumas vezes\n',wcs_header)
-
-        except TimeoutError as e:
-            submission_id = e.args[1]
-
-        else:
-            # got a result, so terminate
-            try_again = False
-    
-    return wcs_header
+    ast.TIMEOUT = 10
+    try:
+        if data is not None:
+            h = fits.getheader(filepath)
+            return ast.solve_from_source_list(data['x'], data['y'],
+                image_width=h['NAXIS1'], image_height=h['NAXIS2'], solve_timeout=40)
+        return ast.solve_from_image(filepath, force_image_upload=True, solve_timeout=40)
+    except Exception as exc:
+        app.logger.warning('Astrometry.net: %s', exc)
+        return None
 
 
 @app.route("/astrometry_net/<dirname>/<filename>", methods=["POST"])
 def astrometrysolve(dirname,filename):
-    '''
-    Essa função faz a requisição para o astrometry.net,
-    tem espaço para usar o método get, possivelmente implementarei
-    para fazer forçando o upload se a solução não existir e retornar
-    á página do plot de table.
-    '''
-    if request.method=='POST':
-
-        req = request.get_json() or {}
-        key = req.get('api_key','')
-        if not key:
-            return jsonify(message='Chave Astrometry.net necessária.'),400
+    req = request.get_json() or {}
+    key = str(req.get('api_key') or '').strip()
+    if dirname != os.path.basename(session.get('pathname','').rstrip('/')):
+        return jsonify(message='Sessão incompatível.'),403
+    filepath = os.path.join(session['pathname'],secure_filename(filename))
+    original = fits.getheader(filepath)
+    width, height = original['NAXIS1'], original['NAXIS2']
+    if _valid_wcs(original, width, height):
+        session['wcs'] = filepath
+        return jsonify(message='OK')
+    try:
+        header = solve_skysolver(filepath)
+    except Exception as exc:
+        app.logger.warning('SkySolver: %s', exc)
+        header = None
+    if header is None and key:
         data = pd.DataFrame(req.get('table',{}))
         sdata = data[data['tipo']=='src'] if 'tipo' in data else data.iloc[:0]
-        if dirname != os.path.basename(session.get('pathname','').rstrip('/')):
-            return jsonify(message='Sessão incompatível.'),403
-        filepath = os.path.join(session['pathname'],secure_filename(filename))
-
-        # Primeira tentativa apenas com a lista de estrelas
         if len(sdata)>=4:
-            print('Tentando com a lista de coordenadas')
-            wcs_header = solveplateastrometry(key,sdata[['x','y']],filepath)
-        else:
-            print('Tentando com a imagem do photutils')
-            wcs_header = solveplateastrometry(key,filepath=filepath)
-        print('Resultado 1\n', wcs_header)
-
-        if not isinstance(wcs_header,fits.Header):
-            print('Tentando com upload da imagem')
-            wcs_header = solveplateastrometry(key,filepath=filepath)
-            print('Resultado 2\n', wcs_header)
-
-        if isinstance(wcs_header,fits.Header):
-            with fits.open(filepath,'update') as f:
-                f[0].header = f[0].header+wcs_header
-            session['wcs'] = filepath
-            
-            return make_response({'message': 'OK'}, 200)
-
-        return make_response(jsonify({'message': 'NO'}),200)
+            header = solveplateastrometry(key,sdata[['x','y']],filepath)
+        if not isinstance(header,fits.Header) or not _valid_wcs(header,width,height):
+            header = solveplateastrometry(key,filepath=filepath)
+    if isinstance(header,fits.Header) and _valid_wcs(header,width,height):
+        # Import only WCS cards, not FITS structural or photometric metadata.
+        solution = WCS(header).to_header(relax=True)
+        with fits.open(filepath,'update') as f:
+            f[0].header.update(solution)
+        session['wcs'] = filepath
+        return jsonify(message='OK')
+    return jsonify(message='NO')
 
 
 def _coluna_numerica_catalogo(coluna):
@@ -663,7 +664,7 @@ def selecionar_automaticamente():
         img=np.asarray(img,dtype=np.float64)
         w=WCS(fits.getheader(session['wcs']))
         if not w.has_celestial:
-            return jsonify(erro='Primeiro obtenha a solução WCS com sua chave Astrometry.net.'),400
+            return jsonify(erro='Primeiro obtenha a solução WCS.'),400
         wcs_header=fits.getheader(session['wcs'])
         wx,wy=wcs_header.get('NAXIS1'),wcs_header.get('NAXIS2')
         if wx is not None and wy is not None and (int(wx),int(wy)) != (img.shape[1],img.shape[0]):
@@ -958,8 +959,8 @@ def search_2MASS():
     
     w = WCS(fits.getheader(UPLOAD_FOLDER+'/'+session['name']))
     r = session['r']
-    o = SkyCoord(w.wcs_pix2world([(0,0)],0), unit='deg')
-    opr = SkyCoord(w.wcs_pix2world([(r,r)],1), unit='deg')
+    o = SkyCoord(w.all_pix2world([(0,0)],0), unit='deg')
+    opr = SkyCoord(w.all_pix2world([(r,r)],1), unit='deg')
     rw = o.separation(opr)[0]
     print('Separação',rw)
 
