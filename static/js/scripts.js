@@ -65,7 +65,7 @@ var N = 0;
 
 
 var carregamentoAutomatico = false;
-function source_onchange(cb_obj, radio=null, graficos=null) {
+function source_onchange(cb_obj, radio=null, graficos=null, movimento=null) {
     if(carregamentoAutomatico) return;
 
     let data = cb_obj.data;
@@ -104,6 +104,10 @@ function source_onchange(cb_obj, radio=null, graficos=null) {
             j: data['j'][n-1],
             k: data['k'][n-1],
             banda: data['banda'][n-1]
+        }
+        if (entry.tipo === 'obj' && movimento && movimento.value === 'fixo') {
+            propagar_objeto_fixo(cb_obj, graficos, entry);
+            return;
         }
         console.log('entry',entry)
         fetch(`${window.origin}/add`, {
@@ -144,6 +148,35 @@ function source_onchange(cb_obj, radio=null, graficos=null) {
     };
 }
 
+
+// Um clique no modo fixo: mesma semente, centroide e fluxo independentes por FITS.
+async function propagar_objeto_fixo(source, graficos, entry) {
+    carregamentoAutomatico = true;
+    try {
+        const linhas = await Promise.all(graficos.tabs.map(async aba => {
+            const resp = await fetch(`${window.origin}/add`, {
+                method: 'POST', credentials: 'include', cache: 'no-cache',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({...entry, banda: aba.title})
+            });
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            return {...await resp.json(), sid: 'obj', colors: 'red'};
+        }));
+        const data = source.data;
+        const keys = Object.keys(data);
+        const manter = Array.from(data.x, (_, i) => i).filter(i => data.tipo[i] !== 'obj');
+        const next = {};
+        for (const k of keys) next[k] = manter.map(i => data[k][i]).concat(linhas.map(row => row[k] ?? null));
+        source.data = next;
+        source.change.emit();
+        N = next.x.length;
+    } catch (error) {
+        console.log('Fetch error: ' + error);
+        window.alert('Falha ao propagar o objeto fixo.');
+    } finally {
+        carregamentoAutomatico = false;
+    }
+}
 
 const clip = (y) => {
     const ni = y.length
