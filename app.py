@@ -782,7 +782,7 @@ def selecionar_automaticamente():
         # Primeiro estimar o fundo através das MESMAS aberturas de céu que serão
         # utilizadas na redução. O teste anterior subtraía a mediana global de
         # pixels, inconsistente com a etapa científica seguinte.
-        sky = selecionar_ceu(img, r, candidates, obj, minimo=3, desejado=30)
+        sky = selecionar_ceu(img, r, candidates, obj, minimo=3, desejado=img.size)
         sky_validas=[]
         for sx,sy in sky:
             livre=True
@@ -793,7 +793,8 @@ def selecionar_automaticamente():
                     break
             if livre:
                 sky_validas.append((float(sx),float(sy)))
-        sky=sky_validas
+        ids = np.linspace(0, len(sky_validas)-1, min(30, len(sky_validas)), dtype=int)
+        sky = [sky_validas[int(i)] for i in ids]
         if len(sky)<3:
             return jsonify(erro=f'Apenas {len(sky)} regiões de céu válidas; são necessárias pelo menos 3 para estimar o fundo.'),400
         sky_per_band={}
