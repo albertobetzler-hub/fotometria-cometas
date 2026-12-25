@@ -258,6 +258,7 @@ def _stats(values):
     return {'n': n, 'media': float(np.mean(a)) if n else np.nan,
             'mediana': float(np.median(a)) if n else np.nan,
             'dp_amostral': float(np.std(a, ddof=1)) if n > 1 else np.nan,
+            'mad_normalizado': float(1.4826*np.median(np.abs(a-np.median(a)))) if n > 1 else np.nan,
             # erro padrão somente descritivo: medições compartilham fluxo do objeto e catálogos
             'ep_media_condicional': float(np.std(a, ddof=1)/np.sqrt(n)) if n > 1 else np.nan}
 

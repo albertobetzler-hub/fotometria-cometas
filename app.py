@@ -1081,6 +1081,9 @@ def reducao(dirname):
             for indice in ('V','B-V','V-R'):
                 linha[indice] = float(exposicao.loc[indice,'mediana']) if indice in exposicao.index else None
                 linha['DP('+indice+')'] = float(exposicao.loc[indice,'dp_amostral']) if indice in exposicao.index else None
+            for indice in ('V','B-V','V-R'):
+                linha['Media('+indice+')'] = float(exposicao.loc[indice,'media']) if indice in exposicao.index else None
+                linha['MADn('+indice+')'] = float(exposicao.loc[indice,'mad_normalizado']) if indice in exposicao.index else None
             relevantes = criticas[(criticas.exposicao==numero) & (criticas.nivel=='Atenção')]
             linha['Alerta'] = '; '.join(relevantes.mensagem.astype(str)) if len(relevantes) else ''
             if linha['JD (UTC)'] is None:
