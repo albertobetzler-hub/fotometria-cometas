@@ -32,7 +32,7 @@ from astropy.stats import sigma_clipped_stats
 from photutils.detection import DAOStarFinder
 from photutils.aperture import CircularAperture, aperture_photometry
 from selecao_automatica import (detectar_estrelas, selecionar_ceu, selecionar_equilibradas,
-    snr_aproximado, medir_fluxo)
+    snr_aproximado, medir_fluxo, selecionar_ceu_multibanda)
 
 import statsmodels.formula.api as smf
 
@@ -780,27 +780,16 @@ def selecionar_automaticamente():
                 except (ValueError,TypeError): sat=None
                 series.append((bandkey,a,float(med),float(sig),gain,sat))
         etapa = 'seleção das regiões de céu'
-        # Primeiro estimar o fundo através das MESMAS aberturas de céu que serão
-        # utilizadas na redução. O teste anterior subtraía a mediana global de
-        # pixels, inconsistente com a etapa científica seguinte.
-        sky = selecionar_ceu(img, r, candidates, obj, minimo=3, desejado=img.size)
-        sky_validas=[]
-        for sx,sy in sky:
-            livre=True
-            for _,a,med,sig,_,_ in series:
-                area=np.pi*r*r
-                if abs(medir_fluxo(a,sx,sy,r)-area*med)>3*max(1.,sig)*np.sqrt(area):
-                    livre=False
-                    break
-            if livre:
-                sky_validas.append((float(sx),float(sy)))
-        ids = np.linspace(0, len(sky_validas)-1, min(30, len(sky_validas)), dtype=int)
-        sky = [sky_validas[int(i)] for i in ids]
-        if len(sky)<3:
-            return jsonify(erro=f'Apenas {len(sky)} regiões de céu válidas; são necessárias pelo menos 3 para estimar o fundo.'),400
-        sky_per_band={}
+        objetos_ceu = {chave: centralizar(a,chave,*(sementes[chave] if movel else obj))
+                       for chave,a,_,_,_,_ in series}
+        sky_by_band = selecionar_ceu_multibanda(series,r,objetos_ceu,candidates)
+        sky_per_band = {}
         for bandkey,a,med,sig,gain,sat in series:
+            sky = sky_by_band[bandkey]
+            if len(sky)<3:
+                return jsonify(erro=f'{bandkey}: apenas {len(sky)} regiões de céu válidas; são necessárias pelo menos 3.'),400
             sky_per_band[bandkey]=float(np.median([medir_fluxo(a,x,y,r) for x,y in sky]))
+        n_ceu = min(map(len,sky_by_band.values()))
 
         etapa = 'projeção das estrelas 2MASS e confirmação na imagem'
         # Usar 2MASS para propor posições e detectar localmente a estrela.
@@ -886,7 +875,7 @@ def selecionar_automaticamente():
             for i,c in enumerate(selected):
                 cx,cy=c['positions'][bandkey]
                 rows.append(dict(banda=bandkey,tipo='src',x=cx,y=cy,ra=float(c['ra']),dec=float(c['dec']),j=float(c['j']),k=float(c['k']),flux=float(c['fluxes'][bandkey]),colors='yellow',sid=f'src{i+1}'))
-            for i,(x,y) in enumerate(sky):
+            for i,(x,y) in enumerate(sky_by_band[bandkey]):
                 rows.append(dict(banda=bandkey,tipo='sky',x=float(x),y=float(y),ra=None,dec=None,j=None,k=None,flux=float(medir_fluxo(a,x,y,r)),colors='blue',sid=f'sky{i+1}'))
         avisos=[]
         if catalogo_possivelmente_truncado:
@@ -895,10 +884,10 @@ def selecionar_automaticamente():
         quadrantes={(int(c['x'] >= width/2), int(c['y'] >= height/2)) for c in selected}
         if len(selected)>=4 and len(quadrantes)<3:
             avisos.append(f'Estrelas de comparacao concentradas em {len(quadrantes)} quadrante(s); inspecione o ajuste.')
-        if len(sky)<12: avisos.append(f'Apenas {len(sky)} regiões de céu; a dispersão do fundo pode ser pouco representativa.')
+        if n_ceu<12: avisos.append(f'Apenas {n_ceu} regiões de céu; a dispersão do fundo pode ser pouco representativa.')
         if len(selected)<8: avisos.append(f'Apenas {len(selected)} estrelas válidas; confira a estabilidade dos coeficientes.')
         if len(selected) and np.ptp([c['j']-c['k'] for c in selected])<0.2: avisos.append('Intervalo J-K estreito; ajuste de cor pode ser instável.')
-        return jsonify(linhas=rows,estrelas=len(selected),ceu=len(sky),imagens=len(series),avisos=avisos,
+        return jsonify(linhas=rows,estrelas=len(selected),ceu=n_ceu,imagens=len(series),avisos=avisos,
                        snr_metodo=('estimativa por ruído de céu (otimista; sem Poisson da fonte)'
                                     if any(item[4] is None for item in series)
                                     else 'céu + Poisson da fonte (ganho conhecido)'),

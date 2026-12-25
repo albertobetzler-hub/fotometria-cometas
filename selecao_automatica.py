@@ -84,6 +84,50 @@ def selecionar_ceu(img, r, fontes, objeto, minimo=20, desejado=30):
     return [locations[int(i)] for i in ids]
 
 
+def selecionar_ceu_multibanda(series, r, objetos, fontes_referencia):
+    """Máscara de fontes por FITS; posições comuns preferidas, sem corte de fluxo global."""
+    from scipy.ndimage import median_filter, binary_dilation, distance_transform_edt
+    h, w = series[0][1].shape
+    margem = int(np.ceil(r + 1))
+    passo = max(1, int(np.ceil(r)))
+    pontos = [(x,y) for y in range(margem,h-margem,passo)
+                    for x in range(margem,w-margem,passo)]
+    livres = {}
+    for chave, a, med, sig, _, sat in series:
+        fontes, _, _ = detectar_estrelas(a,r)
+        fundo = median_filter(a, size= max(15, 2*int(np.ceil(3*r))+1))
+        mascara = ~np.isfinite(a) | (a-fundo > 5*max(sig,1e-12))
+        if sat is not None and np.isfinite(sat):
+            mascara |= a >= sat
+        mascara = binary_dilation(mascara, iterations=2)
+        yy,xx = np.ogrid[:h,:w]
+        for f in list(fontes)+list(fontes_referencia):
+            mascara |= (xx-f['x'])**2+(yy-f['y'])**2 <= max(r,4.)**2
+        ox,oy = objetos[chave]
+        mascara |= (xx-ox)**2+(yy-oy)**2 <= (3*r)**2
+        dist = distance_transform_edt(~mascara)
+        livres[chave] = {(x,y) for x,y in pontos if dist[y,x]>r+0.71}
+    comuns = set.intersection(*livres.values())
+    def escolher(disponiveis, iniciais=()):
+        escolhidos = list(iniciais)
+        contagem = np.zeros(25,dtype=int)
+        def setor(p): return min(4,5*p[1]//h)*5+min(4,5*p[0]//w)
+        for p in escolhidos: contagem[setor(p)]+=1
+        candidatos = sorted(disponiveis-set(escolhidos))
+        while candidatos and len(escolhidos)<30:
+            candidatos = [p for p in candidatos if all((p[0]-q[0])**2+(p[1]-q[1])**2 >= (2*r)**2 for q in escolhidos)]
+            if not candidatos: break
+            def ordem(p):
+                d = min(((p[0]-q[0])**2+(p[1]-q[1])**2 for q in escolhidos),default=0)
+                return (contagem[setor(p)],-d,p[1],p[0])
+            p = min(candidatos,key=ordem)
+            escolhidos.append(p); contagem[setor(p)]+=1
+            candidatos.remove(p)
+        return escolhidos
+    base = escolher(comuns)
+    return {chave: escolher(locais,base) for chave,locais in livres.items()}
+
+
 def snr_aproximado(flux_liquido, npix, sigma_ceu, ganho=None, ruido_leitura=0):
     """SNR baseado no ruído de céu (sem ganho), ou incluindo Poisson com ganho.
 
