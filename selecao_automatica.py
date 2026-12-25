@@ -85,47 +85,48 @@ def selecionar_ceu(img, r, fontes, objeto, minimo=20, desejado=30):
 
 
 def selecionar_ceu_multibanda(series, r, objetos, fontes_referencia):
-    """Máscara de fontes por FITS; posições comuns preferidas, sem corte de fluxo global."""
-    from scipy.ndimage import median_filter, binary_dilation, distance_transform_edt
-    h, w = series[0][1].shape
+    """Amostra independente por FITS, sem seleção pelo fluxo do céu."""
+    from scipy.ndimage import distance_transform_edt
+    resultado = {}
     margem = int(np.ceil(r + 1))
     passo = max(1, int(np.ceil(r)))
-    pontos = [(x,y) for y in range(margem,h-margem,passo)
-                    for x in range(margem,w-margem,passo)]
-    livres = {}
     for chave, a, med, sig, _, sat in series:
-        fontes, _, _ = detectar_estrelas(a,r)
-        fundo = median_filter(a, size= max(15, 2*int(np.ceil(3*r))+1))
-        mascara = ~np.isfinite(a) | (a-fundo > 5*max(sig,1e-12))
+        h, w = a.shape
+        fontes, _, _ = detectar_estrelas(a, r)
+        mascara = ~np.isfinite(a)
         if sat is not None and np.isfinite(sat):
             mascara |= a >= sat
-        mascara = binary_dilation(mascara, iterations=2)
-        yy,xx = np.ogrid[:h,:w]
+        # Máscaras locais, sem construir uma imagem inteira por estrela.
+        def excluir(x, y, raio):
+            x0 = max(0, int(np.floor(x-raio)))
+            x1 = min(w, int(np.ceil(x+raio))+1)
+            y0 = max(0, int(np.floor(y-raio)))
+            y1 = min(h, int(np.ceil(y+raio))+1)
+            if x0 >= x1 or y0 >= y1:
+                return
+            yy, xx = np.ogrid[y0:y1, x0:x1]
+            mascara[y0:y1, x0:x1] |= (xx-x)**2+(yy-y)**2 <= raio**2
         for f in list(fontes)+list(fontes_referencia):
-            mascara |= (xx-f['x'])**2+(yy-f['y'])**2 <= max(r,4.)**2
-        ox,oy = objetos[chave]
-        mascara |= (xx-ox)**2+(yy-oy)**2 <= (3*r)**2
-        dist = distance_transform_edt(~mascara)
-        livres[chave] = {(x,y) for x,y in pontos if dist[y,x]>r+0.71}
-    comuns = set.intersection(*livres.values())
-    def escolher(disponiveis, iniciais=()):
-        escolhidos = list(iniciais)
-        contagem = np.zeros(25,dtype=int)
-        def setor(p): return min(4,5*p[1]//h)*5+min(4,5*p[0]//w)
-        for p in escolhidos: contagem[setor(p)]+=1
-        candidatos = sorted(disponiveis-set(escolhidos))
-        while candidatos and len(escolhidos)<30:
-            candidatos = [p for p in candidatos if all((p[0]-q[0])**2+(p[1]-q[1])**2 >= (2*r)**2 for q in escolhidos)]
-            if not candidatos: break
-            def ordem(p):
-                d = min(((p[0]-q[0])**2+(p[1]-q[1])**2 for q in escolhidos),default=0)
-                return (contagem[setor(p)],-d,p[1],p[0])
-            p = min(candidatos,key=ordem)
-            escolhidos.append(p); contagem[setor(p)]+=1
-            candidatos.remove(p)
-        return escolhidos
-    base = escolher(comuns)
-    return {chave: escolher(locais,base) for chave,locais in livres.items()}
+            excluir(f['x'], f['y'], max(r, 4.))
+        excluir(*objetos[chave], 3*r)
+        dist = distance_transform_edt(~mascara) if mascara.any() else np.full(a.shape, np.inf)
+        pontos = np.array([(x,y) for y in range(margem,h-margem,passo)
+                           for x in range(margem,w-margem,passo)
+                           if dist[y,x] > r+0.71], dtype=int).reshape(-1,2)
+        escolhidos = []
+        if len(pontos):
+            # Começa perto do centro e maximiza a distância à amostra existente.
+            i = int(np.argmin((pontos[:,0]-w/2)**2+(pontos[:,1]-h/2)**2))
+            dmin = np.full(len(pontos), np.inf)
+            while len(escolhidos) < 30:
+                p = pontos[i]
+                escolhidos.append(tuple(map(int,p)))
+                dmin = np.minimum(dmin, np.sum((pontos-p)**2,axis=1))
+                i = int(np.argmax(dmin))
+                if dmin[i] < (2*r)**2:
+                    break
+        resultado[chave] = escolhidos
+    return resultado
 
 
 def snr_aproximado(flux_liquido, npix, sigma_ceu, ganho=None, ruido_leitura=0):

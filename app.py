@@ -782,12 +782,19 @@ def selecionar_automaticamente():
         etapa = 'seleção das regiões de céu'
         objetos_ceu = {chave: centralizar(a,chave,*(sementes[chave] if movel else obj))
                        for chave,a,_,_,_,_ in series}
-        sky_by_band = selecionar_ceu_multibanda(series,r,objetos_ceu,candidates)
+        # Máscara de céu: todas as fontes 2MASS com coordenadas válidas,
+        # independentemente das cores usadas na calibração.
+        cat_ceu = np.isfinite(ra_cat) & np.isfinite(dec_cat)
+        sx_ceu, sy_ceu = w.all_world2pix(ra_cat[cat_ceu], dec_cat[cat_ceu], 0)
+        fontes_ceu = [{'x': float(x), 'y': float(y)}
+                      for x, y in zip(sx_ceu, sy_ceu)
+                      if np.isfinite(x) and np.isfinite(y)]
+        sky_by_band = selecionar_ceu_multibanda(series,r,objetos_ceu,fontes_ceu)
         sky_per_band = {}
         for bandkey,a,med,sig,gain,sat in series:
             sky = sky_by_band[bandkey]
-            if len(sky)<3:
-                return jsonify(erro=f'{bandkey}: apenas {len(sky)} regiões de céu válidas; são necessárias pelo menos 3.'),400
+            if len(sky)<12:
+                return jsonify(erro=f'{bandkey}: apenas {len(sky)} regiões de céu válidas; são necessárias pelo menos 12.'),400
             sky_per_band[bandkey]=float(np.median([medir_fluxo(a,x,y,r) for x,y in sky]))
         n_ceu = min(map(len,sky_by_band.values()))
 

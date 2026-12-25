@@ -16,8 +16,8 @@ def _medidas_banda(table, band, filename):
     if subset.empty:
         raise ValueError(f'Não há medições para {band}:{filename}.')
     sky = pd.to_numeric(subset.loc[subset.tipo == 'sky', 'flux'], errors='coerce').dropna()
-    if len(sky) < 3:
-        raise ValueError(f'{band}:{filename}: são necessárias ao menos 3 amostras do céu.')
+    if len(sky) < 12:
+        raise ValueError(f'{band}:{filename}: são necessárias ao menos 12 amostras do céu.')
     med = float(np.median(sky))
     subset['flux_liquido'] = pd.to_numeric(subset.flux, errors='coerce') - med
     # Fonte ruim não invalida toda a exposição. Apenas o objeto precisa de fluxo válido.
