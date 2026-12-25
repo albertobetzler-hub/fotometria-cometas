@@ -642,7 +642,7 @@ def _coluna_numerica_catalogo(coluna):
 
 @app.route('/selecionar_automaticamente',methods=['POST'])
 def selecionar_automaticamente():
-    """Detecta e mede referências uma única vez, reutilizando posições em FITS alinhados."""
+    """Detecta referências e refina seus centroides em cada FITS alinhado."""
     import astropy.units as u
     etapa = 'leitura da requisição'
     try:
@@ -837,23 +837,26 @@ def selecionar_automaticamente():
             if np.hypot(x-obj[0],y-obj[1])<4*r:
                 counters['proximo_do_objeto']+=1;continue
             measurements={}
+            positions={}
             good=True
             for bandkey,a,med,sig,gain,sat in series:
                 etapa=f'medição da estrela 2MASS {cat_idx}, imagem {bandkey}'
                 try:
-                    flux=float(medir_fluxo(a,x,y,r))
+                    cx,cy=centralizar(a,bandkey,x,y)
+                    flux=float(medir_fluxo(a,cx,cy,r))
                     net=flux-sky_per_band[bandkey]
                 except (ValueError,TypeError,OverflowError):
                     good=False;break
                 if not(np.isfinite(flux) and np.isfinite(net) and net>0):
                     good=False;break
                 measurements[bandkey]=flux
+                positions[bandkey]=(float(cx),float(cy))
             if not good:
                 counters['fluxo_invalido']+=1;continue
             selections.append(dict(x=x,y=y,ra=float(ra_cat[cat_idx]),
                 dec=float(dec_cat[cat_idx]),j=float(j_cat[cat_idx]),
                 k=float(k_cat[cat_idx]),peak=float(candidate.get('peak',0.)),
-                fluxes=measurements))
+                fluxes=measurements,positions=positions))
             counters['aceitas']+=1
         etapa='seleção final J-K'
         if not selections:
@@ -880,7 +883,8 @@ def selecionar_automaticamente():
                 raise ValueError(f'WCS não forneceu coordenadas válidas para {filename}.')
             rows.append(dict(banda=bandkey,tipo='obj',x=float(ox),y=float(oy),ra=ora,dec=odec,flux=float(medir_fluxo(a,ox,oy,r)),j=None,k=None,colors='red',sid='obj'))
             for i,c in enumerate(selected):
-                rows.append(dict(banda=bandkey,tipo='src',x=float(c['x']),y=float(c['y']),ra=float(c['ra']),dec=float(c['dec']),j=float(c['j']),k=float(c['k']),flux=float(c['fluxes'][bandkey]),colors='yellow',sid=f'src{i+1}'))
+                cx,cy=c['positions'][bandkey]
+                rows.append(dict(banda=bandkey,tipo='src',x=cx,y=cy,ra=float(c['ra']),dec=float(c['dec']),j=float(c['j']),k=float(c['k']),flux=float(c['fluxes'][bandkey]),colors='yellow',sid=f'src{i+1}'))
             for i,(x,y) in enumerate(sky):
                 rows.append(dict(banda=bandkey,tipo='sky',x=float(x),y=float(y),ra=None,dec=None,j=None,k=None,flux=float(medir_fluxo(a,x,y,r)),colors='blue',sid=f'sky{i+1}'))
         avisos=[]
