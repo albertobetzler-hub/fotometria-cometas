@@ -263,8 +263,10 @@ def _stats(values):
             'ep_media_condicional': float(np.std(a, ddof=1)/np.sqrt(n)) if n > 1 else np.nan}
 
 
-def processar(table, datadir):
+def processar(table, datadir, catalogo="2MASS", referencias_fixas=None):
     """Retorna dict de DataFrames para livro Excel; sem depender de sessão Flask."""
+    if catalogo not in ("2MASS", "Gaia GSPC"):
+        raise ValueError("Catálogo desconhecido.")
     for key in BANDAS:
         datadir.setdefault(key, [])
     n = len(datadir['fitsV'])
@@ -312,6 +314,22 @@ def processar(table, datadir):
             if band in grouped:
                 alinhadas[band]=_associar(s_v_total,grouped[band][grouped[band].tipo=='src'],band)
                 valid &= np.isfinite(pd.to_numeric(alinhadas[band].m_inst, errors='coerce').to_numpy(float))
+        if catalogo == "Gaia GSPC":
+            # Mantém a seleção inicial 2MASS e o critério existente J-K.
+            # Só utiliza magnitudes Gaia nas bandas disponíveis.
+            bandas_gaia = {'fitsV':'gaia_v', 'fitsB':'gaia_b', 'fitsR':'gaia_r'}
+            for band in grouped:
+                coluna = bandas_gaia[band]
+                if coluna not in s_v:
+                    raise ValueError("Gaia: magnitudes não consultadas.")
+                valid &= np.isfinite(pd.to_numeric(s_v[coluna], errors='coerce'))
+            valid &= s_v.gaia_id.notna()
+            valid &= ~s_v.gaia_id.duplicated(keep=False)
+            if int(valid.sum()) < 4:
+                raise ValueError("Gaia: menos de quatro referências válidas.")
+        if referencias_fixas is not None:
+            permitidas = referencias_fixas.get(i+1, set())
+            valid &= np.array([(float(x),float(y)) in permitidas for x,y in zip(s_v.x,s_v.y)])
         s_v = s_v.loc[valid].reset_index(drop=True)
         if len(s_v)<4:
             raise ValueError(f'Exposição {i+1}: apenas {len(s_v)} referências válidas; são necessárias pelo menos 4 para ajustar as transformações.')
@@ -319,7 +337,12 @@ def processar(table, datadir):
 
         # Primeiro: um único filtro dinâmico de qualidade fotométrica, antes
         # de qualquer ajuste e sem depender da magnitude ou cor do objeto.
-        mascara_sinal, insuficiente = _filtrar_sinal_dinamico(grouped, s_v, alinhadas, valid)
+        if referencias_fixas is None:
+            mascara_sinal, insuficiente = _filtrar_sinal_dinamico(grouped, s_v, alinhadas, valid)
+        else:
+            # Controle experimental: interseção das amostras finais dos dois
+            # métodos, sem nova rejeição diferencial por catálogo.
+            mascara_sinal, insuficiente = np.ones(len(s_v), dtype=bool), False
         if insuficiente:
             alertas.append({'exposicao':i+1,'nivel':'Atenção',
                             'mensagem':'Seleção de qualidade limitada pela quantidade ou variedade de cores das referências.'})
@@ -332,13 +355,21 @@ def processar(table, datadir):
         std = _transformar_2mass(pd.to_numeric(s_v.j).reset_index(drop=True), pd.to_numeric(s_v.k).reset_index(drop=True))
         std['B'] = std['V'] + std['B-V']
         std['R'] = std['V'] - std['V-R']
+        if catalogo == "Gaia GSPC":
+            for letra in ("B", "V", "R"):
+                std[letra] = pd.to_numeric(s_v["gaia_"+letra.lower()], errors="coerce").to_numpy(float)
+            std["B-V"] = std["B"] - std["V"]
+            std["V-R"] = std["V"] - std["R"]
         # Um único conjunto de estrelas é usado nos coeficientes e nas
         # estimativas finais. Recalcular os ajustes após exclusão robusta.
         mags = {'fitsV': s_v.m_inst.to_numpy(float)}
         for band in ('fitsB','fitsR'):
             if band in grouped:
                 mags[band] = alinhadas_validas[band]['m_inst'].to_numpy(float)
-        mascara_robusta, detalhes_rejeicao = _filtrar_referencias_robusto(std, mags)
+        if referencias_fixas is None:
+            mascara_robusta, detalhes_rejeicao = _filtrar_referencias_robusto(std, mags)
+        else:
+            mascara_robusta, detalhes_rejeicao = np.ones(len(std), dtype=bool), []
         removidas = int(np.sum(~mascara_robusta))
 
         for detalhe in detalhes_rejeicao:
@@ -364,7 +395,7 @@ def processar(table, datadir):
             slope, diagnostic, xx, yy, residual = _regressao(x, y, tag)
             T = 1/slope if reciprocal else slope
             diagnostic.update({'exposicao':i+1, 'T':T, 'metodo':'regressao quantilica q=0.5',
-                              'catalogo':'BVR estimado de 2MASS J,K'})
+                              'catalogo':('Gaia DR3 GSPC (JKC)' if catalogo == 'Gaia GSPC' else 'BVR estimado de 2MASS J,K')})
             coeficientes.append(diagnostic)
             if diagnostic['dp_residuos_mag']>0.15:
                 alertas.append({'exposicao':i+1,'nivel':'Atenção','mensagem':f'{tag}: dispersão dos resíduos {diagnostic["dp_residuos_mag"]:.3f} mag (>0,15 mag).'})
@@ -395,6 +426,8 @@ def processar(table, datadir):
             else:
                 vals['B'] = vals['V'] + bV
         refs = pd.concat([s_v[['x','y']].reset_index(drop=True), std], axis=1)
+        if catalogo == 'Gaia GSPC':
+            refs['gaia_id'] = s_v.gaia_id.to_numpy()
         refs['exposicao'] = i+1
         referencias.append(refs)
         for indice, col in vals.items():

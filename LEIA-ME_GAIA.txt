@@ -1,0 +1,29 @@
+ATUALIZAÇÃO EXPERIMENTAL - 2MASS x Gaia DR3 GSPC
+Base: fotometria-cometas-main (6).zip.
+
+Instalação no GitHub:
+- Substituir app.py e reducao_cientifica.py na raiz.
+- Adicionar catalogo_gaia.py e comparacao_gaia.py na raiz.
+- Substituir static/js/scripts.js no caminho existente (não na raiz).
+- Não modificar os demais arquivos nem requirements.txt.
+
+Uso: proceda normalmente com a astrometria, objeto, abertura, seleção de estrelas e céu.
+Em Catálogo fotométrico, selecione 2MASS (atual) para o procedimento original,
+ou Comparar 2MASS e Gaia, e clique Reduzir.
+O modo de comparação entrega comparacao_2mass_gaia.xlsx, com Resultados, Estrelas comuns,
+Estrelas (J, K, BVR estimado e BVR Gaia, identificação e uso), Coeficientes, Residuos e Alertas.
+As medições de fluxo não são refeitas. O controle de estrelas comuns usa a interseção
+das referências finais dos dois ajustes, sem rejeição adicional específica de catálogo.
+O 2MASS continua a fornecer as posições iniciais e o intervalo de J-K; Gaia apenas
+substitui as magnitudes ópticas na redução experimental.
+Associação Gaia: 2 segundos de arco, rejeitando ambiguidades; magnitudes com flag
+de validação igual a 1. Fontes sem contraparte ou fora do intervalo validado não
+entram no ajuste Gaia. Se a consulta falhar ou alguma exposição não puder ser
+calibrada pelo Gaia, o resultado 2MASS permanece e a saída Gaia fica explicitamente vazia.
+Nenhuma magnitude Gaia é inventada ou preenchida com 2MASS.
+Não há dependências novas. A consulta ao Gaia só ocorre no modo comparação.
+O modo original continua como padrão.
+
+Limitação de teste: regressão mediana conferida com solver alternativo e magnitudes
+Gaia simuladas iguais à transformação 2MASS, usando as planilhas do usuário.
+O acesso real ao Gaia TAP e a execução Flask no Render não foram testados neste ambiente.

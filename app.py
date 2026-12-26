@@ -307,14 +307,17 @@ def plotfits(dirname):
     selecionar_automaticamente(source,ref,ganho,movimento);
     '''))
 
+    catalogo_fotometrico = Select(title='Catálogo fotométrico', value='2mass',
+        options=[('2mass','2MASS (atual)'),('gaia','Comparar 2MASS e Gaia')])
     reduzir = Button(label='Reduzir', button_type='primary')
-    reduzir.js_on_click(CustomJS(args=dict(source=source,base=request.url_root, dirname=dirname), code='''
-    salvar_e_reduzir(source,base,dirname);
+    reduzir.js_on_click(CustomJS(args=dict(source=source,base=request.url_root, dirname=dirname,
+                                           catalogo=catalogo_fotometrico), code='''
+    salvar_e_reduzir(source,base,dirname,catalogo.value);
     '''))
     print("URL: ", f"{request.url_root}reducao/{dirname}")
     div, script = components(row(column(contrast,spinner,radio_title,radio_group, reset,copiar,auto,salvar, width=300),\
         column(graficos, tabela, sizing_mode='scale_width'),\
-        column(text1,apikey_input,text2,seletor,text3,send_astrometry,ganho_input,movimento,text4, reduzir, width=200)))
+        column(text1,apikey_input,text2,seletor,text3,send_astrometry,ganho_input,movimento,text4,catalogo_fotometrico, reduzir, width=200)))
 
     return render_template('plot.html', the_div=div, the_script=script,filename=dirdata['name'],bokeh=ver)
 
@@ -1012,7 +1015,13 @@ def reducao(dirname):
         with open(pasta / 'data.json', encoding='utf-8') as fh:
             datadir = json.load(fh)
         table = pd.read_excel(pasta / 'data.xlsx')
-        resultado = processar(table, datadir)
+        pedido_gaia = request.args.get('catalogo') == 'gaia'
+        if pedido_gaia:
+            from comparacao_gaia import comparar, quadros_comparacao
+            comparacao = comparar(table, datadir)
+            resultado = comparacao[0]['2MASS']
+        else:
+            resultado = processar(table, datadir)
         diagnostico = pasta / 'diagnostico_selecao.json'
         if diagnostico.is_file():
             with open(diagnostico,encoding='utf-8') as diagnostico_file:
@@ -1020,7 +1029,7 @@ def reducao(dirname):
             resultado['Selecao'] = pd.DataFrame([{'criterio':key,'quantidade':value} for key,value in info.items()])
         # Diagnóstico opcional e separado. Não altera as equações, as máscaras,
         # os coeficientes nem o Excel simplificado entregue por padrão.
-        if request.args.get('diagnostico') == '1':
+        if request.args.get('diagnostico') == '1' and not pedido_gaia:
             from io import BytesIO
             from zipfile import ZipFile, ZIP_DEFLATED
             saidas = BytesIO()
@@ -1072,6 +1081,15 @@ def reducao(dirname):
                     except (ValueError, TypeError):
                         pass
             por_exposicao[numero] = jd
+        if pedido_gaia:
+            from io import BytesIO
+            livro = BytesIO()
+            with pd.ExcelWriter(livro, engine='openpyxl') as writer:
+                for nome, quadro in quadros_comparacao(*comparacao, datadir, por_exposicao).items():
+                    quadro.to_excel(writer, sheet_name=nome, index=False)
+            livro.seek(0)
+            return send_file(livro, as_attachment=True, download_name='comparacao_2mass_gaia.xlsx',
+                mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
         res = resultado['Resumo']
         registros = []
         criticas = resultado['Alertas']
