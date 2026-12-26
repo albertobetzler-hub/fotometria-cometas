@@ -1,6 +1,4 @@
-"""Busca regional Gaia DR3/GSPC e associação local às referências já medidas."""
-from io import BytesIO
-
+"""Consultas regionais 2MASS e Gaia DR3/GSPC pelo VizieR."""
 import numpy as np
 import pandas as pd
 from scipy.spatial import cKDTree
@@ -9,9 +7,9 @@ BANDAS = ('b', 'v', 'r')
 COLUNAS = ['gaia_id', 'gaia_b', 'gaia_v', 'gaia_r']
 RAIO_ARCSEC = 2.0
 LIMITE = 100000
-TAP_SERVIDORES = (
-    ('Heidelberg (ARI)', 'https://gaia.ari.uni-heidelberg.de/tap/sync'),
-    ('ESA', 'https://gea.esac.esa.int/tap-server/tap/sync'),
+VIZIER_SERVIDORES = (
+    ('Harvard', 'vizier.cfa.harvard.edu'),
+    ('Strasbourg', 'vizier.cds.unistra.fr'),
 )
 CAMPOS = ['source_id', 'ra', 'dec'] + [
     f'{b}_jkc_{s}' for b in BANDAS for s in ('mag', 'flag')
@@ -64,35 +62,66 @@ def _normalizar(result):
     return result
 
 
-def _consultar_vizier(ra, dec, raio):
+def _buscar_vizier(centro, raio, catalogo, colunas, limite, servidor):
+    """Consulta sem filtros adicionais, preservando valores e máscaras."""
+    from astroquery.vizier import Vizier
+    from astropy.table import Table
+    v = Vizier(columns=list(colunas), row_limit=limite, timeout=25,
+               vizier_server=servidor)
+    ts = v.query_region(centro, radius=raio, catalog=catalogo, cache=False)
+    if not len(ts):
+        # Uma resposta vazia é diferente de uma falha de rede.
+        return Table(names=colunas, dtype=[float]*len(colunas))
+    t = ts[0]
+    if not set(colunas).issubset(t.colnames):
+        raise ValueError('Resposta sem colunas esperadas: ' + catalogo)
+    return t[list(colunas)].copy()
+
+
+def consultar_2mass(centro, raio, limite=50000, busca=None):
+    """Mesmo 2MASS PSC; devolve os nomes de colunas usados pelo app/IRSA."""
+    if busca is None:
+        busca = _buscar_vizier
+    colunas = ['RAJ2000', 'DEJ2000', 'Jmag', 'Kmag']
+    erros = []
+    vazio = None
+    for nome, servidor in VIZIER_SERVIDORES:
+        try:
+            t = busca(centro, raio, 'II/246/out', colunas, limite, servidor)
+            for a, b in zip(colunas, ('ra', 'dec', 'j_m', 'k_m')):
+                t.rename_column(a, b)
+            if len(t):
+                return t
+            vazio = t
+        except Exception as exc:
+            erros.append(f'{nome}: {type(exc).__name__}: {exc}')
+    if vazio is not None:
+        return vazio
+    raise ValueError('2MASS/VizieR indisponível: ' + ' | '.join(erros))
+
+
+def _consultar_vizier(ra, dec, raio, servidor):
     from astropy.coordinates import SkyCoord
     import astropy.units as u
-    from astroquery.vizier import Vizier
-
     centro = SkyCoord(ra=ra*u.deg, dec=dec*u.deg, frame='icrs')
 
     def buscar(catalogo, colunas):
-        v = Vizier(columns=colunas, row_limit=LIMITE, timeout=25)
-        ts = v.query_region(centro, radius=raio*u.deg, catalog=catalogo)
-        if not len(ts):
-            return pd.DataFrame(columns=colunas)
-        t = ts[0].to_pandas()
+        t = _buscar_vizier(centro, raio*u.deg, catalogo, colunas, LIMITE, servidor)
         if len(t) >= LIMITE:
             raise ValueError('VizieR: limite de resultados atingido.')
-        if not set(colunas).issubset(t.columns):
-            raise ValueError('VizieR: resposta incompleta de ' + catalogo)
-        t = t[colunas].copy()
+        t = t.to_pandas()
         t['Source'] = t.Source.map(_id_exato)
         return t
 
-    # Consultas por campo, sem enviar listas de estrelas ao servidor.
-    # O catálogo principal é necessário para detectar ambiguidades, mesmo
-    # quando a segunda estrela não tem fotometria sintética GSPC.
+    # Todas as posições Gaia, inclusive as sem fotometria sintética,
+    # são necessárias para detectar associações ambíguas.
     ast = buscar('I/355/gaiadr3', ['Source', 'RA_ICRS', 'DE_ICRS'])
     if ast.empty:
         raise ValueError('VizieR: nenhuma fonte Gaia no campo.')
     fot = buscar('I/360/syntphot',
                  ['Source', 'Bmag', 'Vmag', 'Rmag', 'BFlag', 'VFlag', 'RFlag'])
+    if fot.empty:
+        raise ValueError('VizieR: nenhuma fonte GSPC no campo.')
     result = ast.merge(fot, on='Source', how='left', validate='one_to_one')
     nomes = {'Source':'source_id', 'RA_ICRS':'ra', 'DE_ICRS':'dec'}
     for b in BANDAS:
@@ -101,48 +130,14 @@ def _consultar_vizier(ra, dec, raio):
     return result.rename(columns=nomes)
 
 
-def _ler_resposta(content):
-    from astropy.io.votable import parse
-    vot = parse(BytesIO(content))
-    for item in [vot, *vot.resources]:
-        for info in getattr(item, 'infos', ()):
-            if info.name == 'QUERY_STATUS' and str(info.value).upper() != 'OK':
-                raise ValueError('Gaia TAP: ' + str(info.value))
-        for tabela in getattr(item, 'tables', ()):
-            for info in getattr(tabela, 'infos', ()):
-                if info.name == 'QUERY_STATUS' and str(info.value).upper() != 'OK':
-                    raise ValueError('Gaia TAP: ' + str(info.value))
-    return vot.get_first_table().to_table().to_pandas()
-
-
 def _consultar_regiao(ra, dec, raio, post=None):
     erros = []
-    try:
-        return _normalizar(_consultar_vizier(ra, dec, raio))
-    except Exception as exc:
-        erros.append(f'VizieR: {type(exc).__name__}: {exc}')
-    # Contingência: a mesma busca regional, sem TAP_UPLOAD.
-    if post is None:
-        import requests
-        post = requests.post
-    query = f"""SELECT g.source_id, g.ra, g.dec,
-                p.b_jkc_mag, p.v_jkc_mag, p.r_jkc_mag,
-                p.b_jkc_flag, p.v_jkc_flag, p.r_jkc_flag
-                FROM gaiadr3.gaia_source AS g
-                LEFT OUTER JOIN gaiadr3.synthetic_photometry_gspc AS p
-                ON g.source_id=p.source_id
-                WHERE 1=CONTAINS(POINT('ICRS',g.ra,g.dec),
-                    CIRCLE('ICRS',{ra:.12f},{dec:.12f},{raio:.12f}))"""
-    for nome, url in TAP_SERVIDORES:
+    for nome, servidor in VIZIER_SERVIDORES:
         try:
-            resp = post(url, data={'REQUEST':'doQuery','LANG':'ADQL',
-                'FORMAT':'votable','QUERY':query,'MAXREC':str(LIMITE)},
-                timeout=(8,25))
-            resp.raise_for_status()
-            return _normalizar(_ler_resposta(resp.content))
+            return _normalizar(_consultar_vizier(ra, dec, raio, servidor))
         except Exception as exc:
             erros.append(f'{nome}: {type(exc).__name__}: {exc}')
-    raise ValueError('Falha nos servidores Gaia: ' + ' | '.join(erros))
+    raise ValueError('Gaia/VizieR indisponível: ' + ' | '.join(erros))
 
 
 def consultar_gaia(table, datadir, post=None, consulta=None):

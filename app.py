@@ -26,7 +26,7 @@ from astropy.wcs import WCS
 from astroquery.astrometry_net import AstrometryNet
 from astroquery.exceptions import TimeoutError
 from bs4 import BeautifulSoup
-from astroquery.ipac.irsa import Irsa
+from catalogo_gaia import consultar_2mass
 
 from astropy.stats import sigma_clipped_stats
 from photutils.detection import DAOStarFinder
@@ -484,7 +484,7 @@ def query_2MASS(ra,dec):
     """Associa a fonte mais próxima; sem dados válidos retorna (None,None)."""
     import astropy.units as u
     center = SkyCoord(ra=float(ra)*u.deg, dec=float(dec)*u.deg)
-    Q = Irsa.query_region(center,catalog='fp_psc', spatial='Cone',radius=4*u.arcsec)
+    Q = consultar_2mass(center, 4*u.arcsec, limite=500)
     if Q is None or len(Q)==0:
         return None,None
     m = SkyCoord(ra=np.asarray(Q['ra'],float)*u.deg,dec=np.asarray(Q['dec'],float)*u.deg)
@@ -716,17 +716,9 @@ def selecionar_automaticamente():
             return jsonify(erro='WCS inválido: cantos da imagem não possuem coordenadas finitas.'),400
         radius = (float(np.max(separacoes)) + 10/3600.) * u.deg
         etapa = 'consulta ao catálogo 2MASS'
-        # Astroquery/IRSA limita consultas a 500 linhas por padrao. Num campo
-        # estelar denso isso entrega somente uma parcela espacial do 2MASS,
-        # deixando estrelas de comparacao concentradas numa borda da imagem.
-        # O limite elevado vale so para esta consulta; restaurar ao final.
+        # Manter o limite anterior, sem configurar estado global do cliente.
         limite_catalogo = 50000
-        limite_original = Irsa.ROW_LIMIT
-        try:
-            Irsa.ROW_LIMIT = limite_catalogo
-            catalog = Irsa.query_region(center, catalog='fp_psc', spatial='Cone', radius=radius)
-        finally:
-            Irsa.ROW_LIMIT = limite_original
+        catalog = consultar_2mass(center, radius, limite=limite_catalogo)
         catalogo_possivelmente_truncado = catalog is not None and len(catalog) >= limite_catalogo
         if catalog is None or len(catalog)==0:
             return jsonify(erro='Nenhuma fonte 2MASS encontrada no campo.'),400
@@ -977,8 +969,7 @@ def search_2MASS():
     crval = SkyCoord(ra=np.mean(data['ra']), dec=np.mean(data['dec']), unit='deg', frame='icrs')
     r = 1.1*crval.separation(src).max()
 
-    Q = Irsa.query_region(crval,catalog='fp_psc',spatial='Cone',\
-                          radius=r)[['ra','dec','j_m','k_m']].to_pandas()
+    Q = consultar_2mass(crval, r, limite=500)[['ra','dec','j_m','k_m']].to_pandas()
     print(Q)
     m = SkyCoord(ra=Q['ra'],dec=Q['dec'], unit=('deg','deg'), frame='icrs')
     idx, d2, _ = match_coordinates_sky(src,m)
