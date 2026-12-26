@@ -283,48 +283,92 @@ function salvar_onclick(source) {
 
 }
 
-function send_astrometry(cb_obj, key, source, selected) {
-    var entry = source.data;
-    var name = `${window.location.pathname}`.split('/')[2];
-    name = name + '/' + selected.value.split(':')[1];
-    const url = window.origin + '/astrometry_net/'+name
-    console.log(url)
+async function send_astrometry(cb_obj, key, source, selected) {
+    const dirname = window.location.pathname.split('/')[2];
+    const filename = selected.value.split(':')[1];
+    const name = encodeURIComponent(dirname) + '/' + encodeURIComponent(filename);
+    const url = window.origin + '/astrometry_net/' + name;
+    const statusUrl = window.origin + '/astrometry_status/' + name;
+    const intervalo = 5000;
+    const limite = 600000;
+    const esperar = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const selecionadorDesabilitado = selected.disabled;
 
-    {
-        cb_obj.disabled = true
-        cb_obj.label = 'Solução de placa (aguarde...)'
-        cb_obj.change.emit()
-        fetch(url, {
-            method: "POST",
-            credentials: "include",
-            body: JSON.stringify({api_key:key.value, table:entry}),
-            cache: "no-cache",
-            headers: new Headers({
-                "content-type": "application/json"
-            })
-        })
-        .then(function (response) {
-            if (response.status !== 200) {
-                throw new Error(`HTTP ${response.status}`);
-            }
-            response.json().then(function (data) {
-                console.log(data)
-                if(data['message']!=='OK') {
-                    cb_obj.label = 'Solução de placa (erro)'
-                    cb_obj.active = false
-                    cb_obj.disabled = false
-                    cb_obj.change.emit()
-                }
-                else {
-                    cb_obj.label = 'Solução de placa (concluído)'
-                    cb_obj.disabled = true
-                    cb_obj.change.emit()
-                }
+    function atualizar(label, terminou) {
+        cb_obj.label = label;
+        cb_obj.disabled = terminou;
+        if (!terminou) cb_obj.active = false;
+        cb_obj.change.emit();
+    }
+
+    async function consultar(options, timeout) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeout);
+        try {
+            const r = await fetch(options.url, {
+                method: options.method,
+                credentials: "include",
+                body: options.body,
+                cache: "no-cache",
+                headers: {"content-type": "application/json"},
+                signal: controller.signal
             });
-        })
-        .catch(function (error) {
-            console.log("Fetch error: " + error);
-        });
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return await r.json();
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    cb_obj.disabled = true;
+    cb_obj.label = 'Solução de placa (aguarde...)';
+    cb_obj.change.emit();
+    selected.disabled = true;
+    try {
+        let data = await consultar({
+            url: url, method: "POST",
+            body: JSON.stringify({api_key: key.value, table: source.data})
+        }, 120000);
+        if (data.message === 'PENDING') {
+            const prazo = Date.now() + limite;
+            let proxima = Date.now() + intervalo;
+            const pendente = 'Astrometry.net (pendente; clique para retomar)';
+            while (Date.now() < prazo) {
+                const segundos = Math.max(0, Math.ceil((prazo - Date.now()) / 1000));
+                cb_obj.label = 'Astrometry.net (aguarde: ' + segundos + ' s)';
+                cb_obj.change.emit();
+                await esperar(Math.max(0, Math.min(proxima, prazo) - Date.now()));
+                const restante = prazo - Date.now();
+                if (restante <= 0) break;
+                proxima = Date.now() + intervalo;
+                try {
+                    data = await consultar({url: statusUrl, method: "GET"}, Math.min(25000, restante));
+                    if (data.message !== 'PENDING') break;
+                } catch (error) {
+                    // Falha de consulta não implica falha da solução.
+                    console.log('Consulta Astrometry.net: ' + error);
+                }
+            }
+            if (data.message === 'PENDING') {
+                atualizar(pendente, false);
+                return;
+            }
+        }
+        if (data.message === 'OK') {
+            atualizar('Solução de placa (concluído)', true);
+        } else if (data.message === 'UNKNOWN') {
+            atualizar('Astrometry.net (envio não confirmado)', false);
+            alert('O Astrometry.net pode ter recebido a imagem, mas não retornou o identificador da submissão. Não foi feito outro envio.');
+        } else {
+            atualizar('Solução de placa (erro)', false);
+            if (data.detail) alert(data.detail);
+        }
+    } catch (error) {
+        // Um clique posterior retoma a submissão conhecida no servidor.
+        console.log("Fetch error: " + error);
+        atualizar('Solução de placa (clique para retomar)', false);
+    } finally {
+        selected.disabled = selecionadorDesabilitado;
     }
 }
 
