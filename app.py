@@ -605,198 +605,138 @@ def solve_skysolver(filepath):
     return header
 
 
-def _astrometry_json(response, etapa):
-    app.logger.warning('Astrometry.net %s: HTTP %s, tipo %s',
-                       etapa, response.status_code, response.headers.get('Content-Type', ''))
-    response.raise_for_status()
-    result = response.json()
-    if not isinstance(result, dict):
-        raise ValueError(f'{etapa}: resposta JSON inválida')
-    return result
-
-
-def _astrometry_estado(filepath):
-    """Estado da submissão no servidor, independente do cookie e da página."""
-    try:
-        with open(filepath + '.astrometry.json', encoding='utf-8') as f:
-            return json.load(f)
-    except FileNotFoundError:
-        return {}
-
-
-def _astrometry_salvar_estado(filepath, estado):
-    caminho = filepath + '.astrometry.json'
-    if not estado:
-        try:
-            os.remove(caminho)
-        except FileNotFoundError:
-            pass
-        return
-    # Chamado sob o lock da análise; publicação atômica do identificador.
-    with open(caminho + '.tmp', 'w', encoding='utf-8') as f:
-        json.dump(estado, f)
-    os.replace(caminho + '.tmp', caminho)
-
-
 def solveplateastrometry(key, filepath):
-    """Somente login e upload. Não espera pela solução de placa."""
+    """Submete o FITS completo uma vez e acompanha o subid via HTTPS."""
     import requests
+    import time
+
     base = 'https://nova.astrometry.net'
-    try:
-        with requests.Session() as http:
-            login = _astrometry_json(http.post(base + '/api/login',
-                data={'request-json': json.dumps({'apikey': key})},
-                timeout=(5, 15)), 'login')
-            if login.get('status') != 'success' or not login.get('session'):
-                app.logger.warning('Astrometry.net: autenticação não confirmada.')
-                return jsonify(message='NO', detail='Autenticação não confirmada.')
-            with open(filepath, 'rb') as f:
-                # Se a resposta do upload se perder, não repetir automaticamente
-                # uma submissão que pode já ter sido aceita pelo serviço.
-                _astrometry_salvar_estado(filepath, {'upload_incerto': True})
-                upload = _astrometry_json(http.post(base + '/api/upload',
-                    data={'request-json': json.dumps({'session': login['session']})},
-                    files={'file': (os.path.basename(filepath), f, 'application/octet-stream')},
-                    timeout=(5, 25)), 'upload')
-            if upload.get('status') == 'error':
-                _astrometry_salvar_estado(filepath, {})
-                return jsonify(message='NO', detail='Submissão rejeitada.')
-            if upload.get('status') != 'success' or not upload.get('subid'):
-                raise ValueError('Upload não confirmado')
-            subid = int(upload['subid'])
-            if subid <= 0:
-                raise ValueError('Subid inválido')
-            _astrometry_salvar_estado(filepath, {'subid': subid})
-            app.logger.warning('Astrometry.net: submissão %s recebida.', subid)
-            return jsonify(message='PENDING', subid=subid)
-    except (requests.RequestException, ValueError, OSError, TypeError) as exc:
-        app.logger.warning('Astrometry.net: falha na submissão (%s).', type(exc).__name__)
-        if _astrometry_estado(filepath).get('upload_incerto'):
-            return jsonify(message='UNKNOWN')
-        return jsonify(message='NO')
+    prazo = time.monotonic() + 100
+    pendente = session.get('astrometry_pending') or {}
+    subid = pendente.get('subid') if pendente.get('filepath') == filepath else None
 
+    def tempo():
+        return (5, max(1, min(15, prazo - time.monotonic())))
 
-def _astrometry_consultar(filepath, subid):
-    """Uma consulta, sem espera ativa. Erros transitórios mantêm o subid."""
-    import requests
-    base = 'https://nova.astrometry.net'
-    try:
-        with requests.Session() as http:
-            status = _astrometry_json(http.get(f'{base}/api/submissions/{subid}',
-                timeout=(5, 8)), 'submissão')
-            jobs = [int(j) for j in (status.get('jobs') or []) if j]
-            estados = []
-            for job in jobs:
-                info = _astrometry_json(http.get(f'{base}/api/jobs/{job}',
-                    timeout=(5, 8)), 'job')
-                estado = info.get('status')
-                estados.append(estado)
-                app.logger.warning('Astrometry.net: submissão %s, job %s, status %s.',
-                                   subid, job, estado)
-                if estado == 'success':
-                    r = http.get(f'{base}/wcs_file/{job}', timeout=(5, 8))
-                    r.raise_for_status()
-                    raw = r.content.decode('ascii')
-                    header = fits.Header.fromstring(raw, sep='\n' if '\n' in raw else '')
-                    h = fits.getheader(filepath)
-                    if not _valid_wcs(header, h['NAXIS1'], h['NAXIS2']):
-                        raise ValueError('WCS recebido não passou na validação')
-                    # Manter o subid, inclusive se a resposta ao navegador se perder.
-                    return _astrometry_confirmar(header, filepath, 'Astrometry.net')
-            if (jobs and len(estados) == len(jobs)
-                    and all(e == 'failure' for e in estados)
-                    and status.get('processing_finished')
-                    and not any(j is None for j in status.get('jobs', []))):
-                _astrometry_salvar_estado(filepath, {})
-                app.logger.warning('Astrometry.net: submissão %s terminou sem solução.', subid)
-                return jsonify(message='NO', detail='Astrometry.net não resolveu a placa.')
-    except (requests.RequestException, ValueError, OSError, TypeError, KeyError) as exc:
-        app.logger.warning('Astrometry.net: consulta %s inconclusiva (%s).',
-                           subid, type(exc).__name__)
-    return jsonify(message='PENDING', subid=subid)
+    def resposta_json(response, etapa):
+        app.logger.warning('Astrometry.net %s: HTTP %s, tipo %s',
+                           etapa, response.status_code, response.headers.get('Content-Type', ''))
+        response.raise_for_status()
+        try:
+            result = response.json()
+        except ValueError:
+            raise ValueError(f'{etapa}: resposta não JSON (HTTP {response.status_code})') from None
+        if not isinstance(result, dict):
+            raise ValueError(f'{etapa}: resposta JSON inválida')
+        return result
 
+    with requests.Session() as http:
+        try:
+            if subid is None:
+                login = resposta_json(http.post(base + '/api/login',
+                    data={'request-json': json.dumps({'apikey': key})}, timeout=tempo()), 'login')
+                if login.get('status') != 'success' or not login.get('session'):
+                    app.logger.warning('Astrometry.net: autenticação não confirmada.')
+                    return None
+                with open(filepath, 'rb') as f:
+                    upload = resposta_json(http.post(base + '/api/upload',
+                        data={'request-json': json.dumps({'session': login['session']})},
+                        files={'file': (os.path.basename(filepath), f, 'application/octet-stream')},
+                        timeout=tempo()), 'upload')
+                if upload.get('status') != 'success' or not upload.get('subid'):
+                    app.logger.warning('Astrometry.net: submissão não confirmada.')
+                    return None
+                subid = int(upload['subid'])
+                session['astrometry_pending'] = {'filepath': filepath, 'subid': subid}
+                app.logger.warning('Astrometry.net: submissão %s recebida.', subid)
+            else:
+                app.logger.warning('Astrometry.net: retomando submissão %s, sem reenviar o FITS.', subid)
 
-def _astrometry_confirmar(header, filepath, solver):
-    original = fits.getheader(filepath)
-    width, height = original['NAXIS1'], original['NAXIS2']
-    # Guardar somente a solução externa, nunca o WCS original do FITS.
-    solution = WCS(header).to_header(relax=True)
-    solution['SOLVER'] = solver
-    solution['SOLVW'] = width
-    solution['SOLVH'] = height
-    caminho = _arquivo_solucao_wcs()
-    fits.PrimaryHDU(header=solution).writeto(caminho + '.tmp', overwrite=True)
-    os.replace(caminho + '.tmp', caminho)
-    session['wcs'] = caminho
-    app.logger.info('Solução de placa confirmada: %s (%s)', solver, os.path.basename(filepath))
-    return jsonify(message='OK')
+            while time.monotonic() < prazo:
+                try:
+                    status = resposta_json(http.get(f'{base}/api/submissions/{subid}',
+                        timeout=tempo()), 'submissão')
+                    jobs = [int(j) for j in (status.get('jobs') or []) if j]
+                    estados = []
+                    for job in jobs:
+                        if time.monotonic() >= prazo:
+                            break
+                        info = resposta_json(http.get(f'{base}/api/jobs/{job}',
+                            timeout=tempo()), 'job')
+                        estado = info.get('status')
+                        estados.append(estado)
+                        app.logger.warning('Astrometry.net: submissão %s, job %s, status %s.',
+                                           subid, job, estado)
+                        if estado == 'success':
+                            r = http.get(f'{base}/wcs_file/{job}', timeout=tempo())
+                            r.raise_for_status()
+                            raw = r.content.decode('ascii')
+                            header = fits.Header.fromstring(raw, sep='\n' if '\n' in raw else '')
+                            h = fits.getheader(filepath)
+                            if not _valid_wcs(header, h['NAXIS1'], h['NAXIS2']):
+                                raise ValueError('WCS recebido não passou na validação')
+                            session.pop('astrometry_pending', None)
+                            app.logger.warning('Astrometry.net: WCS recebido do job %s.', job)
+                            return header
+                    if (jobs and len(estados) == len(jobs)
+                            and all(e == 'failure' for e in estados)
+                            and status.get('processing_finished')):
+                        session.pop('astrometry_pending', None)
+                        app.logger.warning('Astrometry.net: submissão %s terminou sem solução.', subid)
+                        return None
+                except (requests.RequestException, ValueError, OSError) as exc:
+                    # Falha transitória de consulta: manter o identificador e
+                    # consultar de novo a MESMA submissão, sem novo upload.
+                    app.logger.warning('Astrometry.net: consulta %s inconclusiva (%s).',
+                                       subid, type(exc).__name__)
+                restante = prazo - time.monotonic()
+                if restante > 0:
+                    time.sleep(min(3, restante))
 
-
-def _astrometry_filepath(dirname, filename):
-    pasta = session.get('pathname', '')
-    if dirname != os.path.basename(pasta.rstrip('/')):
-        return None
-    if filename != secure_filename(filename) or not allowed_file(filename):
-        return None
-    filepath = os.path.join(pasta, filename)
-    return filepath if os.path.isfile(filepath) else None
+            app.logger.warning('Astrometry.net: submissão %s pendente; novo clique retomará a consulta.', subid)
+            return None
+        except (requests.RequestException, ValueError, OSError) as exc:
+            app.logger.warning('Astrometry.net: falha na comunicação (%s).', type(exc).__name__)
+            return None
 
 
 @app.route("/astrometry_net/<dirname>/<filename>", methods=["POST"])
 def astrometrysolve(dirname,filename):
-    import fcntl
     req = request.get_json() or {}
     key = str(req.get('api_key') or '').strip()
-    filepath = _astrometry_filepath(dirname, filename)
-    if not filepath:
-        return jsonify(message='Sessão ou imagem incompatível.'),403
-    # Serializar solicitações da mesma análise (inclusive cliques em abas
-    # diferentes), sem prender o worker durante a espera pelo Astrometry.net.
-    with open(os.path.join(session['pathname'], '.astrometry.lock'), 'a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        session.pop('wcs', None)
-        pendente = _astrometry_estado(filepath)
-        # Compatibilidade com uma submissão aceita pela versão precedente.
-        anterior = session.get('astrometry_pending') or {}
-        if not pendente and anterior.get('filepath') == filepath and anterior.get('subid'):
-            pendente = {'subid': anterior['subid']}
-            _astrometry_salvar_estado(filepath, pendente)
-            session.pop('astrometry_pending', None)
-        if pendente.get('subid'):
-            app.logger.warning('Astrometry.net: retomando submissão %s.', pendente['subid'])
-            return jsonify(message='PENDING', subid=pendente['subid'])
-        if pendente.get('upload_incerto'):
-            return jsonify(message='UNKNOWN')
-        original = fits.getheader(filepath)
-        width, height = original['NAXIS1'], original['NAXIS2']
-        try:
-            header = solve_skysolver(filepath)
-        except Exception as exc:
-            app.logger.warning('SkySolver: %s', exc)
-            header = None
-        if isinstance(header, fits.Header) and _valid_wcs(header, width, height):
-            return _astrometry_confirmar(header, filepath, 'SkySolver')
-        if not key:
-            app.logger.warning('SkySolver sem solução; contingência não acionada (chave ausente).')
-            return jsonify(message='NO', detail='Informe a chave do Astrometry.net para contingência.')
+    if dirname != os.path.basename(session.get('pathname','').rstrip('/')):
+        return jsonify(message='Sessão incompatível.'),403
+    # Cada clique solicita uma nova solução: SkySolver sempre em primeiro.
+    # O cabeçalho de entrada só fornece as dimensões da imagem.
+    session.pop('wcs', None)
+    filepath = os.path.join(session['pathname'],secure_filename(filename))
+    original = fits.getheader(filepath)
+    width, height = original['NAXIS1'], original['NAXIS2']
+    solver = 'SkySolver'
+    try:
+        header = solve_skysolver(filepath)
+    except Exception as exc:
+        app.logger.warning('SkySolver: %s', exc)
+        header = None
+    if (not isinstance(header, fits.Header) or not _valid_wcs(header, width, height)) and key:
+        solver = 'Astrometry.net'
         app.logger.warning('SkySolver sem solução; iniciando contingência Astrometry.net.')
-        return solveplateastrometry(key, filepath)
-
-
-@app.route("/astrometry_status/<dirname>/<filename>", methods=["GET"])
-def astrometry_status(dirname, filename):
-    import fcntl
-    filepath = _astrometry_filepath(dirname, filename)
-    if not filepath:
-        return jsonify(message='Sessão ou imagem incompatível.'),403
-    with open(os.path.join(session['pathname'], '.astrometry.lock'), 'a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        pendente = _astrometry_estado(filepath)
-        if pendente.get('subid'):
-            return _astrometry_consultar(filepath, pendente['subid'])
-        if pendente.get('upload_incerto'):
-            return jsonify(message='UNKNOWN')
-        return jsonify(message='NO', detail='Não há submissão pendente.')
+        header = solveplateastrometry(key, filepath)
+    if (not isinstance(header, fits.Header) or not _valid_wcs(header, width, height)) and not key:
+        app.logger.warning('SkySolver sem solução; contingência não acionada (chave ausente).')
+    if isinstance(header,fits.Header) and _valid_wcs(header,width,height):
+        # Guardar apenas a solução do serviço, sem misturá-la com os cartões
+        # WCS antigos ou alterar os pixels/metadados do FITS recebido.
+        solution = WCS(header).to_header(relax=True)
+        solution['SOLVER'] = solver
+        solution['SOLVW'] = width
+        solution['SOLVH'] = height
+        caminho = _arquivo_solucao_wcs()
+        fits.PrimaryHDU(header=solution).writeto(caminho, overwrite=True)
+        session['wcs'] = caminho
+        app.logger.info('Solução de placa confirmada: %s (%s)', solver, filename)
+        return jsonify(message='OK')
+    return jsonify(message='NO')
 
 
 def _coluna_numerica_catalogo(coluna):
