@@ -145,14 +145,13 @@ def plotfits(dirname):
     r = dirdata['r']
     session['r'] = r
 
-    # Cabeçalho agora é especificado na entrada
-    celestial = False
+    # Não confiar no WCS do FITS enviado. Só uma solução obtida pelo
+    # botão nesta análise pode fornecer coordenadas celestes.
+    if session.get('wcs') != _arquivo_solucao_wcs():
+        session.pop('wcs', None)
     try:
-        img, header = fits.getdata(session['pathname']+dirdata['wcsref'], header=True)
-        session['wcs'] = session['pathname']+dirdata['wcsref']
-        celestial = WCS(header).has_celestial
+        fits.getdata(session['pathname']+dirdata['wcsref'], header=True)
     except (FileNotFoundError, OSError):
-        celestial = False
         return f"Arquivo {dirdata['wcsref']} não corresponde a um nome válido, volte e corrija."
 
     # Faz logo algumas estatísticas da imagem
@@ -164,9 +163,6 @@ def plotfits(dirname):
             # a data de observação de cada imagem    
             session['date'][f'{fil}:{fname}'] = float(Time(header['DATE-OBS']).jd) if 'DATE-OBS' in header else None
 
-            # if not celestial:
-            #     celestial = WCS(header).has_celestial
-            #     session['wcs'] = session['pathname']+fname
                 
 
     # Tabela com os dados de coordenadas
@@ -522,8 +518,11 @@ def add_radec():
     req['flux'] = fluxes['aperture_sum'][0]
 
     # Pega as coordenadas celestes se houver correção
-    w = WCS(fits.getheader(session['wcs']))
-    if w.has_celestial:
+    wcs_header = _cabecalho_solucao_wcs()
+    # Antes da solução, continuam disponíveis a marcação e a fotometria.
+    req.update(ra=None, dec=None, j=None, k=None)
+    if wcs_header is not None:
+        w = WCS(wcs_header)
         ra, dec = w.all_pix2world([(req['x'],req['y'])],0)[0]
         req['ra'] = ra
         req['dec'] = dec
@@ -539,13 +538,43 @@ def add_radec():
     return make_response(jsonify(req), 200)
 
 
+def _arquivo_solucao_wcs():
+    """Arquivo interno, distinto dos FITS recebidos do usuário."""
+    pasta = session.get('pathname')
+    return os.path.join(pasta, '.solucao_astrometrica.fits') if pasta else None
+
+
+def _cabecalho_solucao_wcs():
+    """Nunca abrir WCS do FITS de entrada, inclusive em sessões antigas."""
+    caminho = _arquivo_solucao_wcs()
+    if not caminho or session.get('wcs') != caminho:
+        return None
+    try:
+        header = fits.getheader(caminho)
+        if header.get('SOLVER') not in ('SkySolver', 'Astrometry.net'):
+            return None
+        if _valid_wcs(header, int(header['SOLVW']), int(header['SOLVH'])):
+            return header
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return None
+
+
 def _valid_wcs(header, width, height):
     try:
         w = WCS(header)
         points = np.array([[0., 0.], [width-1., height-1.], [(width-1)/2, (height-1)/2]])
-        return (w.has_celestial and np.isfinite(w.all_pix2world(points, 0)).all()
+        if not (w.has_celestial and np.isfinite(w.all_pix2world(points, 0)).all()
                 and np.isfinite(w.pixel_scale_matrix).all()
-                and abs(np.linalg.det(w.pixel_scale_matrix)) > 0)
+                and abs(np.linalg.det(w.pixel_scale_matrix)) > 0):
+            return False
+        # Recusar também o WCS fictício encontrado nos FITS de 27/07/2023,
+        # caso um serviço devolva esse mesmo cabeçalho sem resolver a placa.
+        if (np.allclose(w.wcs.crval, [0., 0.], rtol=0, atol=1e-12)
+                and np.allclose(np.linalg.svd(w.pixel_scale_matrix, compute_uv=False),
+                                [1., 1.], rtol=0, atol=1e-12)):
+            return False
+        return True
     except Exception:
         return False
 
@@ -595,18 +624,20 @@ def astrometrysolve(dirname,filename):
     key = str(req.get('api_key') or '').strip()
     if dirname != os.path.basename(session.get('pathname','').rstrip('/')):
         return jsonify(message='Sessão incompatível.'),403
+    # Cada clique solicita uma nova solução: SkySolver sempre em primeiro.
+    # O cabeçalho de entrada só fornece as dimensões da imagem.
+    session.pop('wcs', None)
     filepath = os.path.join(session['pathname'],secure_filename(filename))
     original = fits.getheader(filepath)
     width, height = original['NAXIS1'], original['NAXIS2']
-    if _valid_wcs(original, width, height):
-        session['wcs'] = filepath
-        return jsonify(message='OK')
+    solver = 'SkySolver'
     try:
         header = solve_skysolver(filepath)
     except Exception as exc:
         app.logger.warning('SkySolver: %s', exc)
         header = None
-    if header is None and key:
+    if (not isinstance(header, fits.Header) or not _valid_wcs(header, width, height)) and key:
+        solver = 'Astrometry.net'
         data = pd.DataFrame(req.get('table',{}))
         sdata = data[data['tipo']=='src'] if 'tipo' in data else data.iloc[:0]
         if len(sdata)>=4:
@@ -614,11 +645,16 @@ def astrometrysolve(dirname,filename):
         if not isinstance(header,fits.Header) or not _valid_wcs(header,width,height):
             header = solveplateastrometry(key,filepath=filepath)
     if isinstance(header,fits.Header) and _valid_wcs(header,width,height):
-        # Import only WCS cards, not FITS structural or photometric metadata.
+        # Guardar apenas a solução do serviço, sem misturá-la com os cartões
+        # WCS antigos ou alterar os pixels/metadados do FITS recebido.
         solution = WCS(header).to_header(relax=True)
-        with fits.open(filepath,'update') as f:
-            f[0].header.update(solution)
-        session['wcs'] = filepath
+        solution['SOLVER'] = solver
+        solution['SOLVW'] = width
+        solution['SOLVH'] = height
+        caminho = _arquivo_solucao_wcs()
+        fits.PrimaryHDU(header=solution).writeto(caminho, overwrite=True)
+        session['wcs'] = caminho
+        app.logger.info('Solução de placa confirmada: %s (%s)', solver, filename)
         return jsonify(message='OK')
     return jsonify(message='NO')
 
@@ -666,11 +702,11 @@ def selecionar_automaticamente():
         r=float(session.get('r',dd['r']))
         img,hdr=fits.getdata(os.path.join(pasta,nome),header=True)
         img=np.asarray(img,dtype=np.float64)
-        w=WCS(fits.getheader(session['wcs']))
-        if not w.has_celestial:
-            return jsonify(erro='Primeiro obtenha a solução WCS.'),400
-        wcs_header=fits.getheader(session['wcs'])
-        wx,wy=wcs_header.get('NAXIS1'),wcs_header.get('NAXIS2')
+        wcs_header = _cabecalho_solucao_wcs()
+        if wcs_header is None:
+            return jsonify(erro='Primeiro obtenha a solução WCS pelo botão Solução de placa.'),400
+        w = WCS(wcs_header)
+        wx,wy=wcs_header.get('SOLVW'),wcs_header.get('SOLVH')
         if wx is not None and wy is not None and (int(wx),int(wy)) != (img.shape[1],img.shape[0]):
             return jsonify(erro='A solução WCS refere-se a uma imagem de dimensões diferentes. Use uma referência astrométrica das imagens alinhadas.'),400
         # A caixa de ganho é opcional na interface: campo vazio não é 0 nem string válida.
@@ -954,7 +990,10 @@ def search_2MASS():
     Faz busca no catálogo 2MASS a partir das coordenadas celestes
     '''
     
-    w = WCS(fits.getheader(UPLOAD_FOLDER+'/'+session['name']))
+    wcs_header = _cabecalho_solucao_wcs()
+    if wcs_header is None:
+        return jsonify(erro='Primeiro obtenha a solução WCS pelo botão Solução de placa.'),400
+    w = WCS(wcs_header)
     r = session['r']
     o = SkyCoord(w.all_pix2world([(0,0)],0), unit='deg')
     opr = SkyCoord(w.all_pix2world([(r,r)],1), unit='deg')
@@ -1008,6 +1047,8 @@ def reducao(dirname):
         table = pd.read_excel(pasta / 'data.xlsx')
         pedido_gaia = request.args.get('catalogo') == 'gaia'
         if pedido_gaia:
+            if _cabecalho_solucao_wcs() is None:
+                return 'Primeiro obtenha a solução WCS pelo botão Solução de placa.', 400
             from comparacao_gaia import comparar, quadros_comparacao
             comparacao = comparar(table, datadir)
             resultado = comparacao[0]['2MASS']
