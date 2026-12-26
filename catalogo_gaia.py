@@ -3,7 +3,12 @@ from io import BytesIO
 import numpy as np
 import pandas as pd
 
-TAP = 'https://gea.esac.esa.int/tap-server/tap/sync'
+# Serviço TAP documentado pelo ARI; a consulta explícita continua em gaiadr3.
+# A disponibilidade do endpoint síncrono pode variar.
+TAP_SERVIDORES = (
+    ('Heidelberg (ARI)', 'https://gaia.ari.uni-heidelberg.de/tap/sync'),
+    ('ESA', 'https://gea.esac.esa.int/tap-server/tap/sync'),
+)
 BANDAS = ('b', 'v', 'r')
 COLUNAS = ['gaia_id', 'gaia_b', 'gaia_v', 'gaia_r']
 
@@ -37,24 +42,7 @@ def consultar_gaia(table, datadir, post=None):
                              CIRCLE('ICRS',t.ra,t.dec,0.000555555556))
                LEFT OUTER JOIN gaiadr3.synthetic_photometry_gspc AS p
                ON g.source_id=p.source_id"""
-    resp = post(TAP, data={'REQUEST':'doQuery','LANG':'ADQL','FORMAT':'votable',
-                           'UPLOAD':'refs,param:refs','QUERY':query,'MAXREC':str(max(1000,10*len(coords)))},
-                files={'refs':('refs.vot',vv.getvalue(),'application/x-votable+xml')},
-                timeout=(10,45))
-    resp.raise_for_status()
-    from astropy.io.votable import parse
-    vot = parse(BytesIO(resp.content))
-    # TAP pode assinalar erro / truncamento no próprio VOTable.
-    for resource in vot.resources:
-        for info in resource.infos:
-            if info.name == 'QUERY_STATUS' and str(info.value).upper() != 'OK':
-                raise ValueError('Gaia TAP: ' + str(info.value))
-    result = vot.get_first_table().to_table().to_pandas()
-    if result.empty:
-        raise ValueError('Gaia: nenhuma associação encontrada.')
-    required = {'rid','source_id'} | {f'{b}_jkc_{suffix}' for b in BANDAS for suffix in ('mag','flag')}
-    if not required.issubset(result.columns):
-        raise ValueError('Gaia: resposta sem as colunas esperadas.')
+    result = _consultar_servidores(post, query, vv.getvalue(), len(coords))
     # Não escolher às cegas entre múltiplas fontes da Gaia.
     result = result.loc[~result.rid.duplicated(keep=False)].set_index('rid')
     associations = coords.merge(result, left_on='rid', right_index=True, how='left')
@@ -70,3 +58,43 @@ def consultar_gaia(table, datadir, post=None):
     matched.index = refs.index
     out.loc[refs.index,COLUNAS] = matched[COLUNAS]
     return out
+
+
+def _consultar_servidores(post, query, upload, n_refs, parse_result=None):
+    """Tenta o ARI e, se a consulta falhar, o ESA; nunca mistura respostas."""
+    if parse_result is None:
+        parse_result = _ler_resposta
+    erros = []
+    for nome, url in TAP_SERVIDORES:
+        try:
+            resp = post(url, data={'REQUEST':'doQuery','LANG':'ADQL','FORMAT':'votable',
+                        'UPLOAD':'refs,param:refs','QUERY':query,
+                        'MAXREC':str(max(1000,10*n_refs))},
+                        files={'refs':('refs.vot',upload,'application/x-votable+xml')},
+                        timeout=(8,35))
+            resp.raise_for_status()
+            result = parse_result(resp.content)
+            if result.empty:
+                raise ValueError('nenhuma associação encontrada')
+            required = {'rid','source_id'} | {f'{b}_jkc_{suffix}' for b in BANDAS for suffix in ('mag','flag')}
+            if not required.issubset(result.columns):
+                raise ValueError('resposta sem as colunas esperadas')
+            return result
+        except Exception as exc:
+            erros.append(f'{nome}: {type(exc).__name__}: {exc}')
+    raise ValueError('Falha nos servidores Gaia: ' + ' | '.join(erros))
+
+
+def _ler_resposta(content):
+    from astropy.io.votable import parse
+    vot = parse(BytesIO(content))
+    # TAP pode informar erro ou truncamento no próprio VOTable.
+    for item in [vot, *vot.resources]:
+        for info in getattr(item, 'infos', ()):
+            if info.name == 'QUERY_STATUS' and str(info.value).upper() != 'OK':
+                raise ValueError('Gaia TAP: ' + str(info.value))
+        for tabela in getattr(item, 'tables', ()):
+            for info in getattr(tabela, 'infos', ()):
+                if info.name == 'QUERY_STATUS' and str(info.value).upper() != 'OK':
+                    raise ValueError('Gaia TAP: ' + str(info.value))
+    return vot.get_first_table().to_table().to_pandas()
