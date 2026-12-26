@@ -130,25 +130,8 @@ def _buscar_vizier(centro, raio, catalogo, colunas, limite, servidor):
     return t
 
 
-def _buscar_irsa(centro, raio, limite):
-    """Contingência com o mesmo catálogo PSC usado originalmente pelo app."""
-    from astroquery.ipac.irsa import Irsa
-    # Instância própria por consulta; não modificar o estado global do cliente.
-    irsa = type(Irsa)()
-    irsa.ROW_LIMIT = limite
-    irsa.TIMEOUT = 20
-    LOG.warning('2MASS: contingência IRSA fp_psc RA=%.10f DEC=%.10f raio=%.10f deg',
-                centro.icrs.ra.deg, centro.icrs.dec.deg, raio.to_value('deg'))
-    t = irsa.query_region(centro, catalog='fp_psc', spatial='Cone', radius=raio)
-    colunas = ['ra', 'dec', 'j_m', 'k_m']
-    if t is None or not set(colunas).issubset(t.colnames):
-        raise ValueError('IRSA: resposta sem tabela/colunas solicitadas.')
-    LOG.warning('2MASS IRSA: fontes=%d', len(t))
-    return t[colunas].copy()
-
-
 def consultar_2mass(centro, raio, limite=50000, busca=None):
-    """Mesmo 2MASS PSC; Harvard, Strasbourg e IRSA como última contingência."""
+    """Mesmo 2MASS PSC, exclusivamente pelo VizieR."""
     if busca is None:
         busca = _buscar_vizier
     colunas = ['RAJ2000', 'DEJ2000', 'Jmag', 'Kmag']
@@ -159,6 +142,8 @@ def consultar_2mass(centro, raio, limite=50000, busca=None):
             t = busca(centro, raio, 'II/246/out', colunas, limite, servidor)
             for a, b in zip(colunas, ('ra', 'dec', 'j_m', 'k_m')):
                 t.rename_column(a, b)
+            if len(t) >= limite:
+                raise ValueError("VizieR: limite de resultados atingido; consulta incompleta.")
             if len(t):
                 return t
             vazios.append(t)
@@ -166,16 +151,7 @@ def consultar_2mass(centro, raio, limite=50000, busca=None):
         except Exception as exc:
             erros.append(f'{nome}: {type(exc).__name__}: {exc}')
             LOG.warning('2MASS: %s falhou: %s', nome, exc)
-    try:
-        t = _buscar_irsa(centro, raio, limite)
-        if len(t):
-            return t
-        vazios.append(t)
-        erros.append('IRSA: tabela válida, 0 fontes')
-    except Exception as exc:
-        erros.append(f'IRSA: {type(exc).__name__}: {exc}')
-        LOG.warning('2MASS: IRSA falhou: %s', exc)
-    if len(vazios) == 3:
+    if len(vazios) == len(VIZIER_SERVIDORES):
         return vazios[0]
     raise ValueError('2MASS: consulta não confirmada. ' + ' | '.join(erros))
 
