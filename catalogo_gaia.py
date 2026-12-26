@@ -1,8 +1,12 @@
 """Consultas regionais 2MASS e Gaia DR3/GSPC pelo VizieR."""
+from io import BytesIO
+import logging
+
 import numpy as np
 import pandas as pd
 from scipy.spatial import cKDTree
 
+LOG = logging.getLogger('gunicorn.error')
 BANDAS = ('b', 'v', 'r')
 COLUNAS = ['gaia_id', 'gaia_b', 'gaia_v', 'gaia_r']
 RAIO_ARCSEC = 2.0
@@ -62,29 +66,94 @@ def _normalizar(result):
     return result
 
 
+def _ler_votable(conteudo, colunas):
+    """Valida a resposta antes de aceitar uma tabela, inclusive se vazia."""
+    from astropy.io.votable import parse
+    if not conteudo.strip():
+        raise ValueError('Resposta HTTP vazia.')
+    # Erros de serviço não podem ser tratados como ausência de estrelas.
+    try:
+        vot = parse(BytesIO(conteudo))
+    except Exception as exc:
+        raise ValueError('Resposta não é um VOTable válido: ' + str(exc)[:200]) from exc
+
+    def verificar_infos(item):
+        for info in getattr(item, 'infos', ()):
+            nome = str(getattr(info, 'name', '')).lower()
+            valor = str(getattr(info, 'value', ''))
+            if nome == 'error' or (nome == 'query_status' and valor.upper() != 'OK'):
+                raise ValueError('VizieR: ' + nome + ' ' + valor[:200])
+
+    verificar_infos(vot)
+    def verificar_recursos(recursos):
+        for rec in recursos:
+            verificar_infos(rec)
+            for tab in rec.tables:
+                verificar_infos(tab)
+            verificar_recursos(rec.resources)
+    verificar_recursos(vot.resources)
+    for tab in vot.iter_tables():
+        t = tab.to_table(use_names_over_ids=True)
+        if set(colunas).issubset(t.colnames):
+            return t[list(colunas)].copy()
+    raise ValueError('VOTable sem a tabela/colunas solicitadas.')
+
+
 def _buscar_vizier(centro, raio, catalogo, colunas, limite, servidor):
-    """Consulta sem filtros adicionais, preservando valores e máscaras."""
-    from astroquery.vizier import Vizier
-    from astropy.table import Table
-    v = Vizier(columns=list(colunas), row_limit=limite, timeout=25,
-               vizier_server=servidor)
-    ts = v.query_region(centro, radius=raio, catalog=catalogo, cache=False)
-    if not len(ts):
-        # Uma resposta vazia é diferente de uma falha de rede.
-        return Table(names=colunas, dtype=[float]*len(colunas))
-    t = ts[0]
-    if not set(colunas).issubset(t.colnames):
-        raise ValueError('Resposta sem colunas esperadas: ' + catalogo)
-    return t[list(colunas)].copy()
+    """Consulta regional HTTPS, sem depender do HTTP do astroquery 0.4.6."""
+    import requests
+    c = centro.icrs
+    ra, dec = float(c.ra.deg), float(c.dec.deg)
+    radius = float(raio.to_value('deg'))
+    if not (np.isfinite([ra, dec, radius]).all() and 0 <= ra < 360
+            and -90 <= dec <= 90 and 0 < radius <= 180):
+        raise ValueError('Coordenadas ou raio inválidos para consulta.')
+    params = {
+        '-source': catalogo,
+        '-c': f'{ra:.10f} {dec:+.10f}',
+        '-c.rd': f'{radius:.12f}',
+        '-out': ','.join(colunas),
+        '-out.max': str(limite),
+        '-oc.form': 'd',
+    }
+    url = f'https://{servidor}/viz-bin/votable'
+    LOG.warning('VizieR HTTPS: %s %s RA=%.10f DEC=%.10f raio=%.10f deg',
+                servidor, catalogo, ra, dec, radius)
+    resp = requests.get(url, params=params, timeout=(5,20),
+                        headers={'Accept': 'application/x-votable+xml, application/xml, text/xml'})
+    LOG.warning('VizieR %s %s HTTP=%s tipo=%s bytes=%s',
+                servidor, catalogo, resp.status_code,
+                resp.headers.get('Content-Type',''), len(resp.content))
+    resp.raise_for_status()
+    t = _ler_votable(resp.content, colunas)
+    LOG.warning('VizieR %s %s fontes=%d', servidor, catalogo, len(t))
+    return t
+
+
+def _buscar_irsa(centro, raio, limite):
+    """Contingência com o mesmo catálogo PSC usado originalmente pelo app."""
+    from astroquery.ipac.irsa import Irsa
+    # Instância própria por consulta; não modificar o estado global do cliente.
+    irsa = type(Irsa)()
+    irsa.ROW_LIMIT = limite
+    irsa.TIMEOUT = 20
+    LOG.warning('2MASS: contingência IRSA fp_psc RA=%.10f DEC=%.10f raio=%.10f deg',
+                centro.icrs.ra.deg, centro.icrs.dec.deg, raio.to_value('deg'))
+    t = irsa.query_region(centro, catalog='fp_psc', spatial='Cone', radius=raio)
+    colunas = ['ra', 'dec', 'j_m', 'k_m']
+    if t is None or not set(colunas).issubset(t.colnames):
+        raise ValueError('IRSA: resposta sem tabela/colunas solicitadas.')
+    LOG.warning('2MASS IRSA: fontes=%d', len(t))
+    return t[colunas].copy()
 
 
 def consultar_2mass(centro, raio, limite=50000, busca=None):
-    """Mesmo 2MASS PSC; devolve os nomes de colunas usados pelo app/IRSA."""
+    """Mesmo 2MASS PSC; Harvard, Strasbourg e IRSA como última contingência."""
     if busca is None:
         busca = _buscar_vizier
     colunas = ['RAJ2000', 'DEJ2000', 'Jmag', 'Kmag']
     erros = []
-    vazio = None
+    vazios = []
     for nome, servidor in VIZIER_SERVIDORES:
         try:
             t = busca(centro, raio, 'II/246/out', colunas, limite, servidor)
@@ -92,12 +161,23 @@ def consultar_2mass(centro, raio, limite=50000, busca=None):
                 t.rename_column(a, b)
             if len(t):
                 return t
-            vazio = t
+            vazios.append(t)
+            erros.append(f'{nome}: tabela válida, 0 fontes')
         except Exception as exc:
             erros.append(f'{nome}: {type(exc).__name__}: {exc}')
-    if vazio is not None:
-        return vazio
-    raise ValueError('2MASS/VizieR indisponível: ' + ' | '.join(erros))
+            LOG.warning('2MASS: %s falhou: %s', nome, exc)
+    try:
+        t = _buscar_irsa(centro, raio, limite)
+        if len(t):
+            return t
+        vazios.append(t)
+        erros.append('IRSA: tabela válida, 0 fontes')
+    except Exception as exc:
+        erros.append(f'IRSA: {type(exc).__name__}: {exc}')
+        LOG.warning('2MASS: IRSA falhou: %s', exc)
+    if len(vazios) == 3:
+        return vazios[0]
+    raise ValueError('2MASS: consulta não confirmada. ' + ' | '.join(erros))
 
 
 def _consultar_vizier(ra, dec, raio, servidor):
@@ -137,6 +217,7 @@ def _consultar_regiao(ra, dec, raio, post=None):
             return _normalizar(_consultar_vizier(ra, dec, raio, servidor))
         except Exception as exc:
             erros.append(f'{nome}: {type(exc).__name__}: {exc}')
+            LOG.warning('Gaia: %s falhou: %s', nome, exc)
     raise ValueError('Gaia/VizieR indisponível: ' + ' | '.join(erros))
 
 
