@@ -448,6 +448,12 @@ def centralizar(img, banda, cx, cy):
     if not (np.isfinite(cx) and np.isfinite(cy) and np.isfinite(r) and r > 0):
         return cx, cy
     from centroides_gaussianos import ajustar_gaussiana
+    from centroides_janela import experimental, medir
+    if experimental():
+        fwhm = session.get('centroide_fwhm', {}).get(banda, 3.)
+        janela, _ = medir(img, cx, cy, r, fwhm)
+        if janela is not None:
+            return janela['x'], janela['y']
     ajuste = ajustar_gaussiana(img, cx, cy, r)
     if ajuste is not None:
         return ajuste['x'], ajuste['y']
@@ -911,7 +917,11 @@ def selecionar_automaticamente():
                 try: sat=float(sat) if sat is not None else None
                 except (ValueError,TypeError): sat=None
                 series.append((bandkey,a,float(med),float(sig),gain,sat))
-        etapa = 'seleção das regiões de céu'
+        from centroides_janela import experimental, seeing
+        if experimental():
+            refs = [(c['x'], c['y']) for c in candidates if np.hypot(c['x']-obj[0],c['y']-obj[1])>4*r]
+            session['centroide_fwhm'] = {key: seeing(a, refs, r) for key,a,*_ in series}
+        etapa = 'seleção das regiões de céu' 
         objetos_ceu = {chave: centralizar(a,chave,*(sementes[chave] if movel else obj))
                        for chave,a,_,_,_,_ in series}
         # Máscara de céu: todas as fontes 2MASS com coordenadas válidas,
@@ -1287,7 +1297,7 @@ def astrometria_mpc(dirname):
         h=headers[0]
         if request.method=='POST':
             from astrometria_mpc import exportar
-            z=exportar(pasta,datadir,tabela,wcs_path,float(session.get('r',datadir.get('r',8))),request.form)
+            z=exportar(pasta,datadir,tabela,wcs_path,float(session.get('r',datadir.get('r',8))),request.form, fwhm_map=session.get('centroide_fwhm', {}))
             return send_file(z,as_attachment=True,download_name='astrometria_mpc.zip',mimetype='application/zip')
         from metadados_fits import sugerir
         meta = sugerir(headers, request.args.get('ganho',''))

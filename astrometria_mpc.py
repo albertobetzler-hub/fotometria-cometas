@@ -1,9 +1,8 @@
 """Exportação astrométrica independente da fotometria.
 
-Usa a WCS resolvida da sessão e reajusta os centroides por imagem.
-Exporta diretamente as coordenadas da WCS e usa Gaia DR3 (época da
-observação) exclusivamente para validação, sem modificar a WCS,
-os FITS ou data.xlsx.
+Usa a WCS resolvida da sessão e reajusta os centroides por imagem. Refina
+a posição de exportação com uma translação robusta relativa ao Gaia DR3
+(época da observação), sem modificar a WCS, os FITS ou data.xlsx.
 """
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
@@ -16,6 +15,7 @@ import numpy as np
 import pandas as pd
 from scipy.spatial import cKDTree, ConvexHull, QhullError
 from centroides_gaussianos import ajustar_gaussiana
+from centroides_janela import experimental, medir
 
 LOG = logging.getLogger('gunicorn.error')
 ARCSEC = 180.0 / np.pi * 3600.0
@@ -135,9 +135,9 @@ def _associar(pred, cat, dt):
 
 
 def _ajuste(pred, ref, obj):
-    # Validação da WCS no plano tangente centrado no objeto.
-    # A mediana serve apenas à rejeição robusta de discrepantes e ao
-    # diagnóstico de deslocamento; não é aplicada às coordenadas.
+    # Robust translation in the tangent plane centred on the measured
+    # object; no change to original WCS. Validation residuals via
+    # leave-one-out (mediana das demais referências retidas).
     a=_project(pred[:,0],pred[:,1],*obj)
     b=_project(ref[:,0],ref[:,1],*obj)
     d=b-a
@@ -163,12 +163,12 @@ def _ajuste(pred, ref, obj):
             raise ValueError('Objeto fora da cobertura das referências Gaia.')
     except QhullError as exc:
         raise ValueError('Referências Gaia sem cobertura bidimensional.') from exc
-    # Resíduos do WCS efetivamente exportado, incluindo o deslocamento
-    # sistemático não corrigido; mesmos critérios de seleção de referências.
-    rms=np.sqrt(np.mean(d**2,axis=0))
-    return dict(ra=float(obj[0]),dec=float(obj[1]),n=len(d),
+    loo=np.array([d[i]-np.median(np.delete(d,i,axis=0),axis=0) for i in range(len(d))])
+    rms=np.sqrt(np.mean(loo**2,axis=0))
+    coord=_unproject(delta,*obj)
+    return dict(ra=float(coord[0]),dec=float(coord[1]),n=len(d),
                 dx=float(delta[0]),dy=float(delta[1]),rms_ra=float(rms[0]),
-                rms_dec=float(rms[1]),rms_fit=float(np.sqrt(np.mean(np.sum(d**2,axis=1)))))
+                rms_dec=float(rms[1]),rms_fit=float(np.sqrt(np.mean(np.sum(loo**2,axis=1)))))
 
 
 def _date(value):
@@ -242,7 +242,7 @@ def _world(w, xy):
     return result
 
 
-def _centroid_error(img, x, y, r, gain, w, obj, gauss=None):
+def _centroid_error(img, x, y, r, gain, w, obj, gauss=None, janela=None):
     # Propagação de ruído pelo modelo gaussiano ou centro de luz anterior.
     h,ww=img.shape; outer=2*r+2
     if min(x,y,ww-1-x,h-1-y)<outer:
@@ -258,7 +258,12 @@ def _centroid_error(img, x, y, r, gain, w, obj, gauss=None):
     bg=float(np.median(sky)); sig=float(1.4826*np.median(abs(sky-bg)))
     if sig<=0 or not np.isfinite(sig):
         raise ValueError('Ruído local não estimável.')
-    if gauss is not None:
+    if janela is not None:
+        var=np.full_like(janela['signal'],sig**2)
+        if gain is not None: var+=janela['signal']/gain
+        deriv=janela['deriv']
+        cov=(deriv*var[None,:])@deriv.T
+    elif gauss is not None:
         # Covariância linearizada do ajuste por mínimos quadrados não
         # ponderados: J+ diag(var) (J+)^T, incluindo os parâmetros de
         # largura, amplitude e fundo como parâmetros livres.
@@ -339,7 +344,7 @@ def _psv(meta,rows):
     return '\n'.join(lines)+'\n'
 
 
-def exportar(pasta, datadir, tabela, wcs_path, raio, form, consulta=None):
+def exportar(pasta, datadir, tabela, wcs_path, raio, form, consulta=None, fwhm_map=None):
     from astropy.io import fits
     from astropy.wcs import WCS
     meta=metadados(form)
@@ -379,9 +384,25 @@ def exportar(pasta, datadir, tabela, wcs_path, raio, form, consulta=None):
                 if not np.isfinite(xy).all() or not (0<=xy[0]<width and 0<=xy[1]<height):
                     raise ValueError('Optocentro inválido.')
                 row.update(x_fotometria=xy[0], y_fotometria=xy[1])
-                gauss_obj=ajustar_gaussiana(img,*xy,raio)
-                if gauss_obj is not None:
-                    xy=np.array([gauss_obj['x'],gauss_obj['y']],float)
+                fwhm=float((fwhm_map or {}).get(key,3.))
+                janela, motivo = medir(img,*xy,raio,fwhm) if experimental() else (None,'modo legado')
+                gauss_obj=None
+                row.update(fwhm_janela_px=fwhm, motivo_rejeicao_janela=motivo)
+                for fator in (.75,1.,1.5):
+                    teste,_=medir(img,*xy,raio,fwhm,fator) if experimental() else (None,'')
+                    if teste is not None:
+                        pos=_world(w,np.array([[teste['x'],teste['y']]]))[0]
+                        row.update({f'ra_janela_{fator}':pos[0],f'dec_janela_{fator}':pos[1]})
+                legado=ajustar_gaussiana(img,*xy,raio)
+                pos_legado=[legado['x'],legado['y']] if legado is not None else xy
+                pos=_world(w,np.array([pos_legado]))[0]
+                row.update(ra_gauss_ou_posicao=pos[0],dec_gauss_ou_posicao=pos[1])
+                if janela is not None:
+                    xy=np.array([janela['x'],janela['y']])
+                    row.update(metodo_centroide='Janela gaussiana',iteracoes_janela=janela['iterations'])
+                elif legado is not None:
+                    gauss_obj=legado
+                    xy=np.array(pos_legado)
                     row['metodo_centroide']='Gaussiana 2D'
                 else:
                     row['metodo_centroide']='Posição já medida (contingência)'
@@ -395,14 +416,17 @@ def exportar(pasta, datadir, tabela, wcs_path, raio, form, consulta=None):
                 ref=ref[np.isfinite(ref).all(axis=1)&ref.x.between(0,width-1)&ref.y.between(0,height-1)].drop_duplicates()
                 if len(ref)<MIN_REFS: raise ValueError('Poucas referências medidas nesta imagem.')
                 ref_xy=ref.to_numpy(float).copy()
-                n_gauss=0
+                n_gauss=0; n_janela=0
                 for i,(x,y) in enumerate(ref_xy):
+                    jref,_=medir(img,x,y,raio,fwhm) if experimental() else (None,'')
+                    if jref is not None:
+                        ref_xy[i]=jref['x'],jref['y']; n_janela+=1; continue
                     gref=ajustar_gaussiana(img,x,y,raio)
                     if gref is not None:
                         ref_xy[i]=gref['x'],gref['y']
                         n_gauss+=1
                 row.update(n_centroides_gaussianos=n_gauss,
-                           n_centroides_contingencia=len(ref_xy)-n_gauss)
+                           n_centroides_janela=n_janela, n_centroides_contingencia=len(ref_xy)-n_gauss-n_janela)
                 pred=_world(w,ref_xy)
                 a,b=_associar(pred,catalogo,t)
                 fit=_ajuste(a,b,obj)
@@ -419,7 +443,7 @@ def exportar(pasta, datadir, tabela, wcs_path, raio, form, consulta=None):
                     if any(k in comment for k in ('e-/adu','electron/adu','electrons/adu','e/adu')):
                         gain=_positive(h['GAIN'])
                 try:
-                    sigma=_centroid_error(np.asarray(img,float),*xy,raio,gain,w,obj,gauss=gauss_obj)
+                    sigma=_centroid_error(np.asarray(img,float),*xy,raio,gain,w,obj,gauss=gauss_obj, janela=janela)
                     row.update(sigma_optocentro_ra=float(sigma[0]),sigma_optocentro_dec=float(sigma[1]))
                     if gain is not None:
                         row.update(rmsRA=float(np.hypot(fit['rms_ra'],sigma[0])),
@@ -448,11 +472,11 @@ def exportar(pasta, datadir, tabela, wcs_path, raio, form, consulta=None):
             f'Imagens medidas: {len(rows)}\nValidadas: {len(aceitas)}\nLinhas ADES: {len(emitidas)}\n{aviso}\n'
             'Revise as coordenadas, identificação, horários, código MPC e imagens antes de enviar. '
             'Nenhum dado foi submetido ao MPC.\n'
-            'As coordenadas exportadas são diretamente as da WCS; ra/dec coincidem com ra_wcs/dec_wcs no CSV. '
-            'Centroide: ajuste gaussiano circular em cada FITS, com a posição já medida como contingência. '
+            'As coordenadas WCS brutas e as corrigidas para exportação estão no CSV. '
+            'Centroide: janela gaussiana experimental, ajuste gaussiano ou posição já medida como contingência. '
             'O método do objeto e as contagens de ajustes das referências estão no CSV. '
-            'Gaia DR3 propagado por movimento próprio apenas para validação. dx/dy são deslocamentos medianos diagnósticos, não aplicados. '
-            'Resíduos de validação da WCS sem translação em arcsec, RA no plano tangente. '
+            'Correção: translação mediana robusta em plano tangente; Gaia DR3 propagado por movimento próprio. '
+            'Resíduos de validação leave-one-out em arcsec, RA no plano tangente. '
             'Não inclui sistemáticos de fotocentro cometário, paralaxe estelar, refração diferencial ou timing. '
             'As incertezas aleatórias estimadas do optocentro são aproximadas. '
             'Não são medidas independentes para imagens com WCS comum.\n'
