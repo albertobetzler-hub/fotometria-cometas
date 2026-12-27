@@ -303,38 +303,17 @@ def plotfits(dirname):
 
     catalogo_fotometrico = Select(title='Catálogo fotométrico', value='auto',
         options=[('auto','Automático (Gaia → 2MASS)'),('gaia','Comparar 2MASS e Gaia')])
-    reduzir = Button(label='Reduzir', button_type='primary')
+    reduzir = Button(label='Resultados', button_type='primary')
     reduzir.js_on_click(CustomJS(args=dict(source=source,base=request.url_root, dirname=dirname,
                                            catalogo=catalogo_fotometrico), code='''
     salvar_e_reduzir(source,base,dirname,catalogo.value);
     '''))
-    mpc = Button(label='Astrometria (MPC)', button_type='default')
-    mpc.js_on_click(CustomJS(args=dict(source=source, base=request.url_root,
-                                      dirname=dirname, ganho=ganho_input), code=''' 
-    (async () => {
-        try {
-            const data = make_entry(source.data);
-            if (!data.tipo.includes('obj') || !data.tipo.includes('src')) {
-                window.alert('Marque o objeto e as estrelas de campo antes da exportação.');
-                return;
-            }
-            const resp = await fetch(base+'resultado', {
-                method:'POST',credentials:'include',
-                headers:{'Content-Type':'application/json'},
-                body:JSON.stringify(data)
-            });
-            if (!resp.ok) throw new Error('Não foi possível salvar as marcações atuais.');
-            window.location.href = base+'astrometria_mpc/'+encodeURIComponent(dirname)
-                +'?ganho='+encodeURIComponent(ganho.value || '');
-        } catch (e) { window.alert(e.message); }
-    })();
-    '''))
     print("URL: ", f"{request.url_root}reducao/{dirname}")
     div, script = components(row(column(contrast,spinner,radio_title,radio_group, reset,copiar,auto,salvar, width=300),\
         column(graficos, tabela, sizing_mode='scale_width'),\
-        column(text1,text2,seletor,text3,send_astrometry,ganho_input,movimento,text4,catalogo_fotometrico, reduzir, mpc, width=200)))
+        column(text1,text2,seletor,text3,send_astrometry,ganho_input,movimento,text4,catalogo_fotometrico, reduzir, width=200)))
 
-    return render_template('plot.html', the_div=div, the_script=script,filename=dirdata['name'],bokeh=ver)
+    return render_template('plot.html', the_div=div, the_script=script,filename=dirdata['name'],bokeh=ver,dirname=dirname)
 
 
 @app.route('/copiar_marcacoes', methods=['POST'])
@@ -1310,15 +1289,9 @@ def astrometria_mpc(dirname):
             from astrometria_mpc import exportar
             z=exportar(pasta,datadir,tabela,wcs_path,float(session.get('r',datadir.get('r',8))),request.form)
             return send_file(z,as_attachment=True,download_name='astrometria_mpc.zip',mimetype='application/zip')
-        codigos={str(header.get(k,'')).strip() for header in headers
-                 for k in ('MPCCODE','MPC-CODE','OBSCODE') if header.get(k)}
-        codigo=next(iter(codigos)) if len(codigos)==1 else ''
-        return render_template('astrometria_mpc.html', dirname=dirname,
-                               objeto=str(h.get('OBJECT','')).strip(),
-                               telescopio=str(h.get('TELESCOP','')).strip(),
-                               instrumento=str(h.get('INSTRUME','')).strip(),
-                               observador=str(h.get('OBSERVER','')).strip(),
-                               codigo=codigo,ganho=request.args.get('ganho',''))
+        from metadados_fits import sugerir
+        meta = sugerir(headers, request.args.get('ganho',''))
+        return render_template('astrometria_mpc.html', dirname=dirname, **meta)
     except (ValueError,KeyError,FileNotFoundError,TypeError,OSError) as exc:
         return f'Não foi possível exportar a astrometria: {exc}',400,{'Content-Type':'text/plain; charset=utf-8'}
 

@@ -537,6 +537,31 @@ async function salvar_e_reduzir(source, base, dirname, catalogo) {
             body:JSON.stringify(data)
         });
         if(!response.ok) throw new Error('Falha ao salvar medições.');
-        window.location.href=base+'reducao/'+encodeURIComponent(dirname)+(catalogo==='gaia'?'?catalogo=gaia':'');
+        await mostrar_resultados(base, dirname, catalogo);
     } catch(err) {window.alert(err.message);} 
+}
+
+async function mostrar_resultados(base, dirname, catalogo) {
+    const painel=document.getElementById('resultados-integrados');
+    painel.hidden=false;
+    document.getElementById('baixar-fotometria').href=base+'reducao/'+encodeURIComponent(dirname)+(catalogo==='gaia'?'?catalogo=gaia':'');
+    const astro=document.getElementById('painel-astro');
+    astro.textContent='Lendo metadados FITS…';
+    abrir_aba_resultado('foto');
+    painel.scrollIntoView({behavior:'smooth'});
+    try {
+        const r=await fetch(base+'astrometria_mpc/'+encodeURIComponent(dirname),{credentials:'include'});
+        const t=await r.text();
+        if(!r.ok) {astro.textContent=t;return;}
+        const doc=new DOMParser().parseFromString(t,'text/html');
+        const form=doc.querySelector('#form-astro');
+        if(!form) throw new Error('Formulário astrométrico indisponível.');
+        astro.replaceChildren(form);
+    } catch(e) {astro.textContent=e.message;}
+}
+function abrir_aba_resultado(aba) {
+    for(const k of ['foto','astro']) {
+        document.getElementById('painel-'+k).hidden=k!==aba;
+        document.getElementById('aba-'+k).setAttribute('aria-selected',String(k===aba));
+    }
 }

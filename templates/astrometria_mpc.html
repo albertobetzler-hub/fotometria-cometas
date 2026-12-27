@@ -19,21 +19,24 @@ small{display:block;color:#555;margin-top:5px}a{color:#1769a1}p{line-height:1.45
 {% if objeto or telescopio or instrumento %}
 <p><strong>Dados do FITS:</strong><br>{{ objeto }}<br>{{ telescopio }}<br>{{ instrumento }}{% if observador %}<br>Observador: {{ observador }}{% endif %}</p>
 {% endif %}
-<form method="post">
-<label>Designação MPC<input name="designacao" placeholder="Ex.: 12P, C/2023 A3 ou 12345" maxlength="40"></label>
+<form id="form-astro" method="post" action="{{ url_for('astrometria_mpc',dirname=dirname) }}">
+<p>Confirme ou corrija os dados sugeridos pelos headers. Complete somente os campos vazios.</p>
+{% if conflitos %}<p>Headers divergentes: {{ conflitos|join(", ") }}. Verifique antes de exportar.</p>{% endif %}
+<details><summary>Horários extraídos e alertas</summary>{% for tempo in tempos %}<p>{{ tempo }}</p>{% endfor %}</details>
+<label>Designação MPC<input name="designacao" value="{{ designacao }}" placeholder="Ex.: 12P, C/2023 A3 ou 12345" maxlength="40"></label>
 <label>Tipo de designação
-<select name="tipo_id"><option value="permID">Permanente / numerada</option><option value="provID">Provisória</option><option value="trkSub">Identificador temporário</option></select></label>
+<select name="tipo_id"><option value="" {% if not tipo_id %}selected{% endif %}>Selecione</option><option value="permID" {% if tipo_id == "permID" %}selected{% endif %}>Permanente / numerada</option><option value="provID" {% if tipo_id == "provID" %}selected{% endif %}>Provisória</option><option value="trkSub" {% if tipo_id == "trkSub" %}selected{% endif %}>Identificador temporário</option></select></label>
 <label>Código MPC do observatório<input name="codigo" value="{{ codigo }}" maxlength="3" pattern="[A-Z0-9]{3}" placeholder="Confirme o código correto" style="text-transform:uppercase" oninput="this.value=this.value.toUpperCase()"></label>
-<label>Observador<input name="observador" placeholder="Inicial(is) e sobrenome" maxlength="100"></label>
-<label>Medidor / responsável pela submissão<input name="medidor" placeholder="Inicial(is) e sobrenome" maxlength="100"></label>
+<label>Observador<input name="observador" value="{{ observador }}" placeholder="Inicial(is) e sobrenome" maxlength="100"></label>
+<label>Medidor / responsável pela submissão<input name="medidor" value="{{ medidor }}" placeholder="Inicial(is) e sobrenome" maxlength="100"></label>
 <label>Tipo de telescópio
-<select name="design"><option value="">Selecione</option><option value="reflector">Refletor</option><option value="refractor">Refrator</option><option value="catadioptric">Catadióptrico</option></select></label>
-<label>Abertura do telescópio (m)<input name="abertura" type="number" min="0.001" step="any" placeholder="Ex.: 0.50"></label>
+<select name="design"><option value="">Selecione</option><option value="reflector" {% if design == "reflector" %}selected{% endif %}>Refletor</option><option value="refractor" {% if design == "refractor" %}selected{% endif %}>Refrator</option><option value="catadioptric" {% if design == "catadioptric" %}selected{% endif %}>Catadióptrico</option></select></label>
+<label>Abertura do telescópio (m)<input name="abertura" value="{{ abertura }}" type="number" min="0.001" step="any" placeholder="Ex.: 0.50"></label>
 <label>Detector
-<select name="detector"><option value="">Selecione</option><option value="CCD">CCD</option><option value="CMO">CMOS</option></select></label>
-<label>Quando DATE-OBS não indica explicitamente o instante central ou inicial
+<select name="detector"><option value="">Selecione</option><option value="CCD" {% if detector == "CCD" %}selected{% endif %}>CCD</option><option value="CMO" {% if detector == "CMO" %}selected{% endif %}>CMOS</option></select></label>
+{% if precisa_convencao %}<label>Quando DATE-OBS não indica explicitamente o instante central ou inicial
 <select name="convencao"><option value="">Não informado (não estimar horário)</option><option value="inicio">DATE-OBS/JD é o início da exposição</option><option value="meio">DATE-OBS/JD é o centro da exposição</option><option value="fim">DATE-OBS/JD é o fim da exposição</option></select></label>
-<small>O aplicativo dá preferência aos horários explicitamente identificados no cabeçalho, inclusive UT-START.</small>
+<small>O aplicativo dá preferência aos horários explicitamente identificados no cabeçalho, inclusive UT-START.</small>{% endif %}
 <label>Ganho em e-/ADU, se não constar do FITS (opcional)<input name="ganho" type="number" min="0.001" step="any" value="{{ ganho }}"></label>
 <small>Sem ganho conhecido, a incerteza do optocentro não será declarada como incerteza total no ADES.</small>
 <p>Com metadados incompletos, é gerada apenas a tabela astrométrica. O ADES é gerado para imagens validadas e deve ser revisado antes da submissão.</p>

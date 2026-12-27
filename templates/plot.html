@@ -33,6 +33,12 @@
         crossorigin="anonymous"></script>
     <script src="https://cdn.bokeh.org/bokeh/release/bokeh-mathjax-{{ bokeh|safe }}.min.js"
         crossorigin="anonymous"></script>
+    <section id="resultados-integrados" hidden style="margin:24px 0;padding:16px;border:1px solid #bbb">
+      <h2>Resultados da análise</h2>
+      <div role="tablist"><button type="button" role="tab" id="aba-foto" onclick="abrir_aba_resultado('foto')">Fotometria</button> <button type="button" role="tab" id="aba-astro" onclick="abrir_aba_resultado('astro')">Astrometria (MPC)</button></div>
+      <div id="painel-foto" role="tabpanel"><p>Redução fotométrica das marcações salvas.</p><a id="baixar-fotometria">Baixar Excel</a></div>
+      <div id="painel-astro" role="tabpanel" hidden></div>
+    </section>
     {{ the_script|safe }}
   </body>
 </html>

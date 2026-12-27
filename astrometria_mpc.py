@@ -300,7 +300,7 @@ def _safe(value,label,required=False):
 def metadados(form):
     code=_safe(form.get('codigo'),'código MPC')
     desig=_safe(form.get('designacao'),'designação MPC')
-    tipo=form.get('tipo_id','permID')
+    tipo=form.get('tipo_id','permID') or ('permID' if not desig else '')
     if tipo not in ('permID','provID','trkSub'): raise ValueError('Tipo de designação inválido.')
     mode=form.get('detector','')
     design=_safe(form.get('design'),'tipo do telescópio')
