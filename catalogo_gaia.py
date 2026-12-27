@@ -8,7 +8,7 @@ from scipy.spatial import cKDTree
 
 LOG = logging.getLogger('gunicorn.error')
 BANDAS = ('b', 'v', 'r')
-COLUNAS = ['gaia_id', 'gaia_b', 'gaia_v', 'gaia_r']
+COLUNAS = ['gaia_id', 'gaia_b', 'gaia_v', 'gaia_r', 'gaia_variabilidade']
 RAIO_ARCSEC = 2.0
 LIMITE = 100000
 VIZIER_SERVIDORES = (
@@ -51,7 +51,13 @@ def _normalizar(result):
         raise ValueError('Gaia: resposta sem as colunas esperadas.')
     if len(result) >= LIMITE:
         raise ValueError('Gaia: limite de resultados atingido.')
-    result = result[CAMPOS].copy()
+    result = result.copy()
+    if 'variabilidade' not in result:
+        result['variabilidade'] = None
+    result = result[CAMPOS + ['variabilidade']].copy()
+    result['variabilidade'] = result['variabilidade'].map(
+        lambda v: (v.decode() if isinstance(v, bytes) else str(v)).strip().upper()
+        if pd.notna(v) else None)
     result['source_id'] = result.source_id.map(_id_exato)
     for col in CAMPOS[1:]:
         result[col] = pd.to_numeric(result[col], errors='coerce')
@@ -156,7 +162,7 @@ def consultar_2mass(centro, raio, limite=50000, busca=None):
     raise ValueError('2MASS: consulta não confirmada. ' + ' | '.join(erros))
 
 
-def _consultar_vizier(ra, dec, raio, servidor):
+def _consultar_vizier(ra, dec, raio, servidor, permitir_sem_fotometria=False):
     from astropy.coordinates import SkyCoord
     import astropy.units as u
     centro = SkyCoord(ra=ra*u.deg, dec=dec*u.deg, frame='icrs')
@@ -171,36 +177,57 @@ def _consultar_vizier(ra, dec, raio, servidor):
 
     # Todas as posições Gaia, inclusive as sem fotometria sintética,
     # são necessárias para detectar associações ambíguas.
-    ast = buscar('I/355/gaiadr3', ['Source', 'RA_ICRS', 'DE_ICRS'])
+    ast = buscar('I/355/gaiadr3', ['Source', 'RA_ICRS', 'DE_ICRS', 'VarFlag'])
     if ast.empty:
         raise ValueError('VizieR: nenhuma fonte Gaia no campo.')
-    fot = buscar('I/360/syntphot',
-                 ['Source', 'Bmag', 'Vmag', 'Rmag', 'BFlag', 'VFlag', 'RFlag'])
-    if fot.empty:
-        raise ValueError('VizieR: nenhuma fonte GSPC no campo.')
-    result = ast.merge(fot, on='Source', how='left', validate='one_to_one')
-    nomes = {'Source':'source_id', 'RA_ICRS':'ra', 'DE_ICRS':'dec'}
+    campos_fot = ['Source', 'Bmag', 'Vmag', 'Rmag', 'BFlag', 'VFlag', 'RFlag']
+    try:
+        fot = buscar('I/360/syntphot', campos_fot)
+        if fot.empty:
+            raise ValueError('VizieR: nenhuma fonte GSPC no campo.')
+        result = ast.merge(fot, on='Source', how='left', validate='one_to_one')
+    except Exception as exc:
+        if not permitir_sem_fotometria:
+            raise
+        LOG.warning('Gaia GSPC indisponível em %s: %s; preservando a variabilidade DR3.', servidor, exc)
+        result = ast.copy()
+        for c in campos_fot[1:]:
+            result[c] = np.nan
+    nomes = {'Source':'source_id', 'RA_ICRS':'ra', 'DE_ICRS':'dec',
+             'VarFlag':'variabilidade'}
     for b in BANDAS:
         nomes[b.upper() + 'mag'] = f'{b}_jkc_mag'
         nomes[b.upper() + 'Flag'] = f'{b}_jkc_flag'
     return result.rename(columns=nomes)
 
 
-def _consultar_regiao(ra, dec, raio, post=None):
+def _consultar_regiao(ra, dec, raio, post=None, permitir_sem_fotometria=False):
     erros = []
+    parcial = None
     for nome, servidor in VIZIER_SERVIDORES:
         try:
-            return _normalizar(_consultar_vizier(ra, dec, raio, servidor))
+            if permitir_sem_fotometria:
+                catalogo = _normalizar(_consultar_vizier(ra, dec, raio, servidor,
+                                                        permitir_sem_fotometria=True))
+            else:
+                catalogo = _normalizar(_consultar_vizier(ra, dec, raio, servidor))
+            if permitir_sem_fotometria and not catalogo.v_jkc_mag.notna().any():
+                if parcial is None:
+                    parcial = catalogo
+                continue
+            return catalogo
         except Exception as exc:
             erros.append(f'{nome}: {type(exc).__name__}: {exc}')
             LOG.warning('Gaia: %s falhou: %s', nome, exc)
+    if parcial is not None:
+        return parcial
     raise ValueError('Gaia/VizieR indisponível: ' + ' | '.join(erros))
 
 
-def consultar_gaia(table, datadir, post=None, consulta=None):
+def consultar_gaia(table, datadir, post=None, consulta=None, permitir_sem_fotometria=False):
     out = table.copy()
     for col in COLUNAS:
-        out[col] = None if col == 'gaia_id' else np.nan
+        out[col] = None if col in ('gaia_id', 'gaia_variabilidade') else np.nan
     mask = (out.tipo == 'src') & out.banda.astype(str).isin(
         ['fitsV:' + str(f) for f in datadir.get('fitsV', [])])
     refs = out.loc[mask, ['ra', 'dec']].apply(pd.to_numeric, errors='coerce')
@@ -211,8 +238,12 @@ def consultar_gaia(table, datadir, post=None, consulta=None):
         raise ValueError('Gaia: nenhuma coordenada válida de referência.')
     coords = refs.drop_duplicates().reset_index(drop=True)
     ra, dec, raio = _regiao(coords)
-    catalogo = (_consultar_regiao(ra, dec, raio, post) if consulta is None
-                else _normalizar(consulta(ra, dec, raio)))
+    if consulta is not None:
+        catalogo = _normalizar(consulta(ra, dec, raio))
+    elif permitir_sem_fotometria:
+        catalogo = _consultar_regiao(ra, dec, raio, post, permitir_sem_fotometria=True)
+    else:
+        catalogo = _consultar_regiao(ra, dec, raio, post)
     if catalogo.empty:
         return out
     # Distância esférica exata via corda na esfera unitária; mesma
@@ -225,6 +256,7 @@ def consultar_gaia(table, datadir, post=None, consulta=None):
             continue
         fonte = catalogo.iloc[matches[0]]
         out.at[idx, 'gaia_id'] = fonte.source_id
+        out.at[idx, 'gaia_variabilidade'] = fonte.variabilidade
         for b in BANDAS:
             mag = fonte[f'{b}_jkc_mag']
             if np.isfinite(mag) and fonte[f'{b}_jkc_flag'] == 1:

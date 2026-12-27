@@ -172,7 +172,7 @@ def _filtrar_referencias_robusto(std, magnitudes, limiar=2.5, minimo=8, max_iter
 
 
 
-def _filtrar_sinal_dinamico(grouped, s_v, alinhadas, valid):
+def _filtrar_sinal_dinamico(grouped, s_v, alinhadas, valid, catalogo='2MASS'):
     """Uma máscara para todas as bandas, a partir de SINAL / ruído do céu.
 
     A variabilidade das aberturas de céu é um indicador de ruído empírico,
@@ -214,7 +214,17 @@ def _filtrar_sinal_dinamico(grouped, s_v, alinhadas, valid):
     # A calibração exige variedade de cores: na falta dela, conservar a amostra.
     jk = (pd.to_numeric(s_v['j'],errors='coerce').to_numpy(float)
           -pd.to_numeric(s_v['k'],errors='coerce').to_numpy(float))
-    if int(escolhidas.sum()) < 8 or np.ptp(jk[escolhidas]) < .05:
+    # Para referências Gaia sem fotometria 2MASS, conservar a diversidade
+    # das cores ópticas efetivamente empregadas. No fluxo antigo, nada muda.
+    cores = [jk]
+    if catalogo == 'Gaia GSPC' and not np.isfinite(jk).all():
+        cores = []
+        for banda, a, b in (('fitsB','gaia_b','gaia_v'), ('fitsR','gaia_v','gaia_r')):
+            if banda in grouped:
+                cores.append(s_v[a].to_numpy(float)-s_v[b].to_numpy(float))
+    if int(escolhidas.sum()) < 8 or any(
+            not np.isfinite(c[escolhidas]).all() or np.ptp(c[escolhidas]) < .05
+            for c in cores):
         return todas, True
     return escolhidas, False
 
@@ -263,7 +273,7 @@ def _stats(values):
             'ep_media_condicional': float(np.std(a, ddof=1)/np.sqrt(n)) if n > 1 else np.nan}
 
 
-def processar(table, datadir, catalogo="2MASS", referencias_fixas=None):
+def processar(table, datadir, catalogo="2MASS", referencias_fixas=None, excluir_variaveis=False, gaia_sem_jk=False):
     """Retorna dict de DataFrames para livro Excel; sem depender de sessão Flask."""
     if catalogo not in ("2MASS", "Gaia GSPC"):
         raise ValueError("Catálogo desconhecido.")
@@ -308,6 +318,8 @@ def processar(table, datadir, catalogo="2MASS", referencias_fixas=None):
         k = pd.to_numeric(s_v.k, errors='coerce').to_numpy(float)
         j = pd.to_numeric(s_v.j, errors='coerce').to_numpy(float)
         valid = np.isfinite(j) & np.isfinite(k) & ((j-k)>-.1) & ((j-k)<1.) & np.isfinite(s_v.m_inst.to_numpy(float))
+        if catalogo == "Gaia GSPC" and gaia_sem_jk:
+            valid = np.isfinite(s_v.m_inst.to_numpy(float))
         # Identificar fontes equivalentes nas demais bandas antes de filtrar.
         alinhadas={}
         for band in ('fitsB','fitsR'):
@@ -327,6 +339,9 @@ def processar(table, datadir, catalogo="2MASS", referencias_fixas=None):
             valid &= ~s_v.gaia_id.duplicated(keep=False)
             if int(valid.sum()) < 4:
                 raise ValueError("Gaia: menos de quatro referências válidas.")
+        if excluir_variaveis and 'gaia_variabilidade' in s_v:
+            variaveis = s_v.gaia_variabilidade.eq('VARIABLE').fillna(False).to_numpy(dtype=bool)
+            valid &= ~variaveis
         if referencias_fixas is not None:
             permitidas = referencias_fixas.get(i+1, set())
             valid &= np.array([(float(x),float(y)) in permitidas for x,y in zip(s_v.x,s_v.y)])
@@ -338,7 +353,7 @@ def processar(table, datadir, catalogo="2MASS", referencias_fixas=None):
         # Primeiro: um único filtro dinâmico de qualidade fotométrica, antes
         # de qualquer ajuste e sem depender da magnitude ou cor do objeto.
         if referencias_fixas is None:
-            mascara_sinal, insuficiente = _filtrar_sinal_dinamico(grouped, s_v, alinhadas, valid)
+            mascara_sinal, insuficiente = _filtrar_sinal_dinamico(grouped, s_v, alinhadas, valid, catalogo)
         else:
             # Controle experimental: interseção das amostras finais dos dois
             # métodos, sem nova rejeição diferencial por catálogo.

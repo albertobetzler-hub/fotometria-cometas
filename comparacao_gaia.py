@@ -11,18 +11,29 @@ def _chaves(res, exp):
     return set(zip(ref.x.astype(float), ref.y.astype(float)))
 
 def comparar(table, datadir, consulta=consultar_gaia):
-    baseline = processar(table, datadir.copy())
-    resultados = {'2MASS':baseline}
+    resultados = {}
     mensagens = []
     enriquecida = table.copy()
     for c in ('gaia_id','gaia_b','gaia_v','gaia_r'):
         enriquecida[c] = None if c == 'gaia_id' else np.nan
     try:
-        enriquecida = consulta(table, datadir)
-        resultados['Gaia'] = processar(enriquecida, datadir.copy(), catalogo='Gaia GSPC')
+        enriquecida = (consultar_gaia(table, datadir, permitir_sem_fotometria=True)
+                       if consulta is consultar_gaia else consulta(table, datadir))
+        resultados['Gaia'] = processar(enriquecida, datadir.copy(), catalogo='Gaia GSPC',
+                                       excluir_variaveis=True)
     except Exception as exc:
         mensagens.append({'exposicao':None,'metodo':'Gaia','mensagem':
             f'Gaia indisponível ou referências insuficientes ({type(exc).__name__}): {exc}. Resultado 2MASS mantido; Gaia não calculado.'})
+    baseline = processar(enriquecida, datadir.copy(), excluir_variaveis=True)
+    resultados = {'2MASS':baseline, **resultados}
+    for exp, f in enumerate(datadir['fitsV'], 1):
+        ref = enriquecida.loc[(enriquecida.tipo=='src') & (enriquecida.banda=='fitsV:'+f)]
+        flag = ref.get('gaia_variabilidade', pd.Series(None, index=ref.index, dtype=object))
+        nvar = int(flag.eq('VARIABLE').sum())
+        nsem = int((~flag.isin(['VARIABLE', 'NOT_AVAILABLE', 'CONSTANT'])).sum())
+        if nvar or nsem:
+            mensagens.append({'exposicao':exp,'metodo':'Ambos','mensagem':
+                f'Gaia VARIABLE: {nvar} referência(s) excluída(s); variabilidade não verificada: {nsem}.'})
     comuns = {}
     if 'Gaia' in resultados:
         for exp in range(1,len(datadir['fitsV'])+1):
@@ -34,8 +45,8 @@ def comparar(table, datadir, consulta=consultar_gaia):
                 continue
             one = {k:[v[exp-1]] if k in ('fitsB','fitsV','fitsR') and v else [] for k,v in datadir.items() if k in ('fitsB','fitsV','fitsR')}
             try:
-                a=processar(enriquecida,one.copy(),referencias_fixas={1:conjunto})
-                b=processar(enriquecida,one.copy(),catalogo='Gaia GSPC',referencias_fixas={1:conjunto})
+                a=processar(enriquecida,one.copy(),referencias_fixas={1:conjunto}, excluir_variaveis=True)
+                b=processar(enriquecida,one.copy(),catalogo='Gaia GSPC',referencias_fixas={1:conjunto}, excluir_variaveis=True)
                 if _chaves(a,1)!=conjunto or _chaves(b,1)!=conjunto:
                     raise ValueError('Amostras finais não coincidem.')
                 for res in (a,b):

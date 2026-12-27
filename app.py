@@ -301,8 +301,8 @@ def plotfits(dirname):
     selecionar_automaticamente(source,ref,ganho,movimento);
     '''))
 
-    catalogo_fotometrico = Select(title='Catálogo fotométrico', value='2mass',
-        options=[('2mass','2MASS (atual)'),('gaia','Comparar 2MASS e Gaia')])
+    catalogo_fotometrico = Select(title='Catálogo fotométrico', value='auto',
+        options=[('auto','Automático (Gaia → 2MASS)'),('gaia','Comparar 2MASS e Gaia')])
     reduzir = Button(label='Reduzir', button_type='primary')
     reduzir.js_on_click(CustomJS(args=dict(source=source,base=request.url_root, dirname=dirname,
                                            catalogo=catalogo_fotometrico), code='''
@@ -821,23 +821,48 @@ def selecionar_automaticamente():
         if not np.isfinite(separacoes).all():
             return jsonify(erro='WCS inválido: cantos da imagem não possuem coordenadas finitas.'),400
         radius = (float(np.max(separacoes)) + 10/3600.) * u.deg
-        etapa = 'consulta ao catálogo 2MASS'
-        # Manter o limite anterior, sem configurar estado global do cliente.
+        etapa = 'consulta ao catálogo de posições'
+        # A lista 2MASS original continua a propor estrelas e mascarar o céu
+        # quando disponível. O catálogo CALIBRADOR é escolhido na redução.
+        # Se 2MASS estiver indisponível, Gaia permite concluir a fotometria.
         limite_catalogo = 50000
-        catalog = consultar_2mass(center, radius, limite=limite_catalogo)
-        catalogo_possivelmente_truncado = catalog is not None and len(catalog) >= limite_catalogo
-        if catalog is None or len(catalog)==0:
-            return jsonify(erro='Nenhuma fonte 2MASS encontrada no campo.'),400
-        etapa = 'conversão numérica das colunas 2MASS'
-        ra_cat = _coluna_numerica_catalogo(catalog['ra'])
-        dec_cat = _coluna_numerica_catalogo(catalog['dec'])
-        j_cat = _coluna_numerica_catalogo(catalog['j_m'])
-        k_cat = _coluna_numerica_catalogo(catalog['k_m'])
-        valido_cat = (np.isfinite(ra_cat) & np.isfinite(dec_cat)
-                      & np.isfinite(j_cat) & np.isfinite(k_cat)
-                      & ((j_cat-k_cat)>-.1) & ((j_cat-k_cat)<1.))
-        if not np.any(valido_cat):
-            return jsonify(erro='2MASS consultado, mas sem fontes com J, K e coordenadas válidos no intervalo de cor.'),400
+        origem_catalogo = '2MASS'
+        try:
+            catalog = consultar_2mass(center, radius, limite=limite_catalogo)
+            if catalog is None or len(catalog)==0:
+                raise ValueError('Nenhuma fonte 2MASS encontrada no campo.')
+            ra_cat = _coluna_numerica_catalogo(catalog['ra'])
+            dec_cat = _coluna_numerica_catalogo(catalog['dec'])
+            j_cat = _coluna_numerica_catalogo(catalog['j_m'])
+            k_cat = _coluna_numerica_catalogo(catalog['k_m'])
+            valido_cat = (np.isfinite(ra_cat) & np.isfinite(dec_cat)
+                          & np.isfinite(j_cat) & np.isfinite(k_cat)
+                          & ((j_cat-k_cat)>-.1) & ((j_cat-k_cat)<1.))
+            if not np.any(valido_cat):
+                raise ValueError('Nenhuma fonte 2MASS com J, K e cor válidos.')
+            brilho_cat = j_cat
+            catalogo_possivelmente_truncado = len(catalog) >= limite_catalogo
+            fontes_mascara = np.isfinite(ra_cat) & np.isfinite(dec_cat)
+        except ValueError as exc:
+            app.logger.warning('2MASS indisponível para posições; tentando Gaia: %s', exc)
+            from catalogo_gaia import _consultar_regiao
+            origem_catalogo = 'Gaia'
+            catalog = _consultar_regiao(float(center.ra.deg), float(center.dec.deg),
+                                       float(radius.to_value(u.deg)))
+            ra_cat = catalog.ra.to_numpy(float)
+            dec_cat = catalog.dec.to_numpy(float)
+            j_cat = np.full(len(catalog), np.nan)
+            k_cat = np.full(len(catalog), np.nan)
+            brilho_cat = catalog.v_jkc_mag.to_numpy(float)
+            fontes_mascara = np.isfinite(ra_cat) & np.isfinite(dec_cat) & np.isfinite(brilho_cat)
+            valido_cat = fontes_mascara.copy()
+            for fil, letra in (('fitsB','b'), ('fitsV','v'), ('fitsR','r')):
+                if dd.get(fil):
+                    valido_cat &= (np.isfinite(catalog[f'{letra}_jkc_mag'].to_numpy(float))
+                                   & (catalog[f'{letra}_jkc_flag'].to_numpy(float)==1))
+            catalogo_possivelmente_truncado = False
+            if not np.any(valido_cat):
+                return jsonify(erro='Sem fontes Gaia GSPC válidas nas bandas solicitadas.'),400
         indices_cat=np.flatnonzero(valido_cat)
         # Associação por separação angular: vetores NumPy float64 explícitos.
         # Evita dtype object/colunas mascaradas em operações de coordenadas.
@@ -885,7 +910,7 @@ def selecionar_automaticamente():
                        for chave,a,_,_,_,_ in series}
         # Máscara de céu: todas as fontes 2MASS com coordenadas válidas,
         # independentemente das cores usadas na calibração.
-        cat_ceu = np.isfinite(ra_cat) & np.isfinite(dec_cat)
+        cat_ceu = fontes_mascara
         sx_ceu, sy_ceu = w.all_world2pix(ra_cat[cat_ceu], dec_cat[cat_ceu], 0)
         fontes_ceu = [{'x': float(x), 'y': float(y)}
                       for x, y in zip(sx_ceu, sy_ceu)
@@ -899,7 +924,7 @@ def selecionar_automaticamente():
             sky_per_band[bandkey]=float(np.median([medir_fluxo(a,x,y,r) for x,y in sky]))
         n_ceu = min(map(len,sky_by_band.values()))
 
-        etapa = 'projeção das estrelas 2MASS e confirmação na imagem'
+        etapa = f'projeção das estrelas {origem_catalogo} e confirmação na imagem'
         # Usar 2MASS para propor posições e detectar localmente a estrela.
         # Evita perder fontes por associação angular rígida de 2 arcsec.
         # Cada fonte deve coincidir com uma detecção real (até 3.5 pixels).
@@ -917,7 +942,7 @@ def selecionar_automaticamente():
                       fluxo_invalido=0, aceitas=0)
         selections=[]
         # Ordem por brilho do catálogo (J menor primeiro), sem limitar a quantidade.
-        for ix_local in np.argsort(j_cat[indices_cat]):
+        for ix_local in np.argsort(brilho_cat[indices_cat]):
             cat_idx=int(indices_cat[int(ix_local)])
             sx=float(px[int(ix_local)]);sy=float(py[int(ix_local)])
             if not(np.isfinite(sx) and np.isfinite(sy)) or not(margin<=sx<width-margin and margin<=sy<height-margin):
@@ -938,7 +963,7 @@ def selecionar_automaticamente():
             positions={}
             good=True
             for bandkey,a,med,sig,gain,sat in series:
-                etapa=f'medição da estrela 2MASS {cat_idx}, imagem {bandkey}'
+                etapa=f'medição da estrela {origem_catalogo} {cat_idx}, imagem {bandkey}'
                 try:
                     cx,cy=centralizar(a,bandkey,x,y)
                     flux=float(medir_fluxo(a,cx,cy,r))
@@ -952,14 +977,17 @@ def selecionar_automaticamente():
             if not good:
                 counters['fluxo_invalido']+=1;continue
             selections.append(dict(x=x,y=y,ra=float(ra_cat[cat_idx]),
-                dec=float(dec_cat[cat_idx]),j=float(j_cat[cat_idx]),
-                k=float(k_cat[cat_idx]),peak=float(candidate.get('peak',0.)),
+                dec=float(dec_cat[cat_idx]),j=float(j_cat[cat_idx]) if origem_catalogo=='2MASS' else None,
+                k=float(k_cat[cat_idx]) if origem_catalogo=='2MASS' else None,peak=float(candidate.get('peak',0.)),
                 fluxes=measurements,positions=positions))
             counters['aceitas']+=1
-        etapa='seleção final J-K'
+        etapa='seleção final das referências'
         if not selections:
-            return jsonify(erro='Nenhuma estrela 2MASS coincidiu com fontes detectadas e fluxos positivos. Verifique a solução WCS.',diagnostico=counters),400
-        selected=selecionar_equilibradas(selections)
+            return jsonify(erro=f'Nenhuma estrela {origem_catalogo} coincidiu com fontes detectadas e fluxos positivos. Verifique a solução WCS.',diagnostico=counters),400
+        selected=(selecionar_equilibradas(selections) if origem_catalogo=='2MASS'
+                  else sorted(selections, key=lambda c: -float(c.get('peak',0.))))
+        if origem_catalogo == 'Gaia':
+            counters['catalogo_com_fotometria_gaia'] = counters.pop('catalogo_com_jk')
         with open(os.path.join(pasta,'diagnostico_selecao.json'),'w',encoding='utf-8') as diagnostico_file:
             json.dump(counters,diagnostico_file,ensure_ascii=False,indent=2)
         # Os rejeitados não interrompem o processamento. Diagnóstico resumido
@@ -982,7 +1010,7 @@ def selecionar_automaticamente():
             rows.append(dict(banda=bandkey,tipo='obj',x=float(ox),y=float(oy),ra=ora,dec=odec,flux=float(medir_fluxo(a,ox,oy,r)),j=None,k=None,colors='red',sid='obj'))
             for i,c in enumerate(selected):
                 cx,cy=c['positions'][bandkey]
-                rows.append(dict(banda=bandkey,tipo='src',x=cx,y=cy,ra=float(c['ra']),dec=float(c['dec']),j=float(c['j']),k=float(c['k']),flux=float(c['fluxes'][bandkey]),colors='yellow',sid=f'src{i+1}'))
+                rows.append(dict(banda=bandkey,tipo='src',x=cx,y=cy,ra=float(c['ra']),dec=float(c['dec']),j=c['j'],k=c['k'],flux=float(c['fluxes'][bandkey]),colors='yellow',sid=f'src{i+1}'))
             for i,(x,y) in enumerate(sky_by_band[bandkey]):
                 rows.append(dict(banda=bandkey,tipo='sky',x=float(x),y=float(y),ra=None,dec=None,j=None,k=None,flux=float(medir_fluxo(a,x,y,r)),colors='blue',sid=f'sky{i+1}'))
         avisos=[]
@@ -994,7 +1022,7 @@ def selecionar_automaticamente():
             avisos.append(f'Estrelas de comparacao concentradas em {len(quadrantes)} quadrante(s); inspecione o ajuste.')
         if n_ceu<12: avisos.append(f'Apenas {n_ceu} regiões de céu; a dispersão do fundo pode ser pouco representativa.')
         if len(selected)<8: avisos.append(f'Apenas {len(selected)} estrelas válidas; confira a estabilidade dos coeficientes.')
-        if len(selected) and np.ptp([c['j']-c['k'] for c in selected])<0.2: avisos.append('Intervalo J-K estreito; ajuste de cor pode ser instável.')
+        if origem_catalogo=='2MASS' and len(selected) and np.ptp([c['j']-c['k'] for c in selected])<0.2: avisos.append('Intervalo J-K estreito; ajuste de cor pode ser instável.')
         return jsonify(linhas=rows,estrelas=len(selected),ceu=n_ceu,imagens=len(series),avisos=avisos,
                        snr_metodo=('estimativa por ruído de céu (otimista; sem Poisson da fonte)'
                                     if any(item[4] is None for item in series)
@@ -1120,7 +1148,8 @@ def reducao(dirname):
             comparacao = comparar(table, datadir)
             resultado = comparacao[0]['2MASS']
         else:
-            resultado = processar(table, datadir)
+            from calibracao_automatica import calibrar
+            resultado = calibrar(table, datadir)
         diagnostico = pasta / 'diagnostico_selecao.json'
         if diagnostico.is_file():
             with open(diagnostico,encoding='utf-8') as diagnostico_file:
@@ -1151,6 +1180,7 @@ def reducao(dirname):
                     ('04_resumo.csv', resultado['Resumo']),
                     ('05_medicoes.csv', resultado['Medicoes']),
                     ('06_alertas.csv', resultado['Alertas']),
+                    ('07_catalogo.csv', resultado['Catalogo']),
                 ):
                     arquivo_zip.writestr(nome, quadro.to_csv(index=False).encode('utf-8-sig'))
             saidas.seek(0)
@@ -1190,6 +1220,7 @@ def reducao(dirname):
             return send_file(livro, as_attachment=True, download_name='comparacao_2mass_gaia.xlsx',
                 mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
         res = resultado['Resumo']
+        catalogos = resultado['Catalogo'].set_index('exposicao')
         registros = []
         criticas = resultado['Alertas']
         for numero in sorted(por_exposicao):
@@ -1201,6 +1232,7 @@ def reducao(dirname):
             for indice in ('V','B-V','V-R'):
                 linha['Media('+indice+')'] = float(exposicao.loc[indice,'media']) if indice in exposicao.index else None
                 linha['MADn('+indice+')'] = float(exposicao.loc[indice,'mad_normalizado']) if indice in exposicao.index else None
+            linha['Catálogo'] = catalogos.loc[numero, 'catalogo']
             relevantes = criticas[(criticas.exposicao==numero) & (criticas.nivel=='Atenção')]
             linha['Alerta'] = '; '.join(relevantes.mensagem.astype(str)) if len(relevantes) else ''
             if linha['JD (UTC)'] is None:
