@@ -145,14 +145,11 @@ def plotfits(dirname):
     r = dirdata['r']
     session['r'] = r
 
-    # Cabeçalho agora é especificado na entrada
-    celestial = False
+    # O WCS original do FITS nunca é usado como solução astrométrica.
+    session.pop('wcs', None)
     try:
         img, header = fits.getdata(session['pathname']+dirdata['wcsref'], header=True)
-        session['wcs'] = session['pathname']+dirdata['wcsref']
-        celestial = WCS(header).has_celestial
     except (FileNotFoundError, OSError):
-        celestial = False
         return f"Arquivo {dirdata['wcsref']} não corresponde a um nome válido, volte e corrija."
 
     # Faz logo algumas estatísticas da imagem
@@ -522,8 +519,8 @@ def add_radec():
     req['flux'] = fluxes['aperture_sum'][0]
 
     # Pega as coordenadas celestes se houver correção
-    w = WCS(fits.getheader(session['wcs']))
-    if w.has_celestial:
+    w = WCS(fits.getheader(session['wcs'])) if session.get('wcs') else None
+    if w is not None and w.has_celestial:
         ra, dec = w.all_pix2world([(req['x'],req['y'])],0)[0]
         req['ra'] = ra
         req['dec'] = dec
@@ -598,9 +595,7 @@ def astrometrysolve(dirname,filename):
     filepath = os.path.join(session['pathname'],secure_filename(filename))
     original = fits.getheader(filepath)
     width, height = original['NAXIS1'], original['NAXIS2']
-    if _valid_wcs(original, width, height):
-        session['wcs'] = filepath
-        return jsonify(message='OK')
+    session.pop('wcs', None)
     try:
         header = solve_skysolver(filepath)
     except Exception as exc:
@@ -616,9 +611,12 @@ def astrometrysolve(dirname,filename):
     if isinstance(header,fits.Header) and _valid_wcs(header,width,height):
         # Import only WCS cards, not FITS structural or photometric metadata.
         solution = WCS(header).to_header(relax=True)
-        with fits.open(filepath,'update') as f:
-            f[0].header.update(solution)
-        session['wcs'] = filepath
+        # Guarda apenas a solução externa, sem misturar cartões WCS originais.
+        solution['SOLWID'] = width
+        solution['SOLHEI'] = height
+        solution_path = filepath + '.solved-wcs'
+        fits.PrimaryHDU(header=solution).writeto(solution_path, overwrite=True)
+        session['wcs'] = solution_path
         return jsonify(message='OK')
     return jsonify(message='NO')
 
@@ -666,11 +664,13 @@ def selecionar_automaticamente():
         r=float(session.get('r',dd['r']))
         img,hdr=fits.getdata(os.path.join(pasta,nome),header=True)
         img=np.asarray(img,dtype=np.float64)
+        if not session.get('wcs'):
+            return jsonify(erro='Primeiro obtenha a solução WCS.'),400
         w=WCS(fits.getheader(session['wcs']))
         if not w.has_celestial:
             return jsonify(erro='Primeiro obtenha a solução WCS.'),400
         wcs_header=fits.getheader(session['wcs'])
-        wx,wy=wcs_header.get('NAXIS1'),wcs_header.get('NAXIS2')
+        wx,wy=wcs_header.get('SOLWID'),wcs_header.get('SOLHEI')
         if wx is not None and wy is not None and (int(wx),int(wy)) != (img.shape[1],img.shape[0]):
             return jsonify(erro='A solução WCS refere-se a uma imagem de dimensões diferentes. Use uma referência astrométrica das imagens alinhadas.'),400
         # A caixa de ganho é opcional na interface: campo vazio não é 0 nem string válida.
@@ -954,7 +954,9 @@ def search_2MASS():
     Faz busca no catálogo 2MASS a partir das coordenadas celestes
     '''
     
-    w = WCS(fits.getheader(UPLOAD_FOLDER+'/'+session['name']))
+    if not session.get('wcs'):
+        return jsonify(erro='Primeiro obtenha a solução WCS.'),400
+    w = WCS(fits.getheader(session['wcs']))
     r = session['r']
     o = SkyCoord(w.all_pix2world([(0,0)],0), unit='deg')
     opr = SkyCoord(w.all_pix2world([(r,r)],1), unit='deg')
