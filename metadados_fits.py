@@ -1,7 +1,38 @@
 """Sugestões conservadoras; nunca substituem a confirmação humana."""
 import re
+import math
 
-def sugerir(headers, ganho=''):
+def ganho_eletronico(header):
+    """Lê ganho eletrônico em e-/ADU; nunca infere ganho instrumental ambíguo.
+
+    EGAIN segue a convenção de ganho eletrônico em e-/ADU. GAIN é aceito
+    somente quando o comentário indica essa unidade. Valor ausente, inválido
+    ou sem unidade confirmada retorna None, sem bloquear a redução.
+    """
+    def positivo(v):
+        try:
+            if isinstance(v, bool):
+                return None
+            g = float(v)
+            return g if math.isfinite(g) and g > 0 else None
+        except (ValueError, TypeError, OverflowError):
+            return None
+    g = positivo(header.get('EGAIN'))
+    if g is not None:
+        return g
+    if 'GAIN' in header:
+        try:
+            comentario = str(header.comments['GAIN']).lower()
+        except (AttributeError, KeyError, TypeError, IndexError):
+            comentario = ''
+        comentario = ''.join(comentario.split())
+        if any(u in comentario for u in ('e-/adu', 'e/adu', 'electron/adu',
+                                         'electrons/adu', 'electron(s)/adu')):
+            return positivo(header.get('GAIN'))
+    return None
+
+
+def sugerir(headers):
     conflitos=[]
     def unico(*keys):
         vals={str(h[k]).strip() for h in headers for k in keys if k in h and str(h[k]).strip()}
@@ -31,4 +62,4 @@ def sugerir(headers, ganho=''):
             t,origem=instante_central(h,''); tempos.append(f'{t.isoformat()} ({origem})')
         except (ValueError,TypeError,OverflowError) as e:
             tempos.append(str(e)); precisa_convencao |= 'Confirme se' in str(e)
-    return dict(objeto=objeto,telescopio=telescopio,instrumento=instrumento,codigo=codigo,designacao=designacao,tipo_id=tipo_id,observador=unico('OBSERVER'),medidor=unico('MEASURER'),design=design,detector=detector,abertura=abertura,ganho=unico('EGAIN') or ganho,conflitos=conflitos,tempos=tempos,precisa_convencao=precisa_convencao)
+    return dict(objeto=objeto,telescopio=telescopio,instrumento=instrumento,codigo=codigo,designacao=designacao,tipo_id=tipo_id,observador=unico('OBSERVER'),medidor=unico('MEASURER'),design=design,detector=detector,abertura=abertura,conflitos=conflitos,tempos=tempos,precisa_convencao=precisa_convencao)

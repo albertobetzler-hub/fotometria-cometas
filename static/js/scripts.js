@@ -494,7 +494,7 @@ function f(cb_obj,radio,source,r) {
 }
 
 
-async function selecionar_automaticamente(source, ref, ganho, movimento) {
+async function selecionar_automaticamente(source, ref, movimento) {
     const data = source.data;
     const objetos = [];
     for(let i=0;i<data.x.length;i++) {
@@ -509,7 +509,7 @@ async function selecionar_automaticamente(source, ref, ganho, movimento) {
     try {
         const response = await fetch(`${window.origin}/selecionar_automaticamente`,{
             method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},
-            body:JSON.stringify({referencia:ref.value,objetos,ganho_manual:ganho.value,movimento:movimento.value})
+            body:JSON.stringify({referencia:ref.value,objetos,movimento:movimento.value})
         });
         const output = await response.json();
         if(!response.ok) throw new Error(output.erro || 'Falha na seleção automática');

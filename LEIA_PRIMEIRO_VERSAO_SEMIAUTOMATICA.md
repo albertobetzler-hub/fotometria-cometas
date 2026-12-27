@@ -22,7 +22,7 @@ Esta entrega preserva a base do aplicativo e acrescenta seleção semiautomátic
 2. Use WCS existente ou informe sua própria chave Astrometry.net e resolva a imagem de referência.
 3. Defina o raio da abertura. Clique com **obj** no optocentro da imagem de referência e confira o ponto. Você também pode continuar marcando estrelas e céu manualmente.
 4. Em **Comportamento do objeto**, escolha **Fixo na imagem** ou **Móvel entre exposições**. No caso móvel, indique **um optocentro em cada imagem V**; o programa aplicará esse centro às bandas da mesma exposição. A posição do objeto não será copiada cegamente entre épocas.
-5. Caso o FITS não possua `GAIN` ou `EGAIN` válido (em e-/ADU), informe o **ganho eletrônico** no campo correspondente. Não há redução automática do limiar SNR na ausência do ganho.
+5. O ganho eletrônico é lido automaticamente do FITS (EGAIN ou GAIN com unidade e-/ADU confirmada). Se não estiver disponível, a redução prossegue com uma estimativa de ruído de céu, sem solicitar preenchimento manual.
 6. Clique em **Selecionar estrelas e céu automaticamente**. O programa substitui as marcações anteriores **após confirmação**. Confira o resultado nas imagens e na tabela.
 7. Clique em **Reduzir**. O aplicativo salva a tabela e produz o arquivo Excel.
 

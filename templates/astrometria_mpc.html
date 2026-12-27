@@ -15,7 +15,7 @@ small{display:block;color:#555;margin-top:5px}a{color:#1769a1}p{line-height:1.45
 <body>
 <a href="{{ url_for('plotfits',dirname=dirname) }}">Voltar à fotometria</a>
 <h1>Astrometria (MPC)</h1>
-<p>Exporta as posições do objeto já marcado, por imagem, com validação Gaia DR3. Nenhuma observação será enviada automaticamente.</p>
+<p>Exporta as posições do objeto já marcado, por imagem, diretamente da WCS, com validação Gaia DR3 sem translação. Nenhuma observação será enviada automaticamente.</p>
 {% if objeto or telescopio or instrumento %}
 <p><strong>Dados do FITS:</strong><br>{{ objeto }}<br>{{ telescopio }}<br>{{ instrumento }}{% if observador %}<br>Observador: {{ observador }}{% endif %}</p>
 {% endif %}
@@ -37,8 +37,7 @@ small{display:block;color:#555;margin-top:5px}a{color:#1769a1}p{line-height:1.45
 {% if precisa_convencao %}<label>Quando DATE-OBS não indica explicitamente o instante central ou inicial
 <select name="convencao"><option value="">Não informado (não estimar horário)</option><option value="inicio">DATE-OBS/JD é o início da exposição</option><option value="meio">DATE-OBS/JD é o centro da exposição</option><option value="fim">DATE-OBS/JD é o fim da exposição</option></select></label>
 <small>O aplicativo dá preferência aos horários explicitamente identificados no cabeçalho, inclusive UT-START.</small>{% endif %}
-<label>Ganho em e-/ADU, se não constar do FITS (opcional)<input name="ganho" type="number" min="0.001" step="any" value="{{ ganho }}"></label>
-<small>Sem ganho conhecido, a incerteza do optocentro não será declarada como incerteza total no ADES.</small>
+<small>O ganho eletrônico é lido do FITS. Se não estiver disponível, a exportação prossegue sem rmsRA/rmsDec (incertezas astrométricas combinadas); o RMS de validação da WCS permanece disponível.</small>
 <p>Com metadados incompletos, é gerada apenas a tabela astrométrica. O ADES é gerado para imagens validadas e deve ser revisado antes da submissão.</p>
 <button type="submit">Baixar astrometria</button>
 </form>

@@ -2,7 +2,7 @@ from bokeh.plotting import figure
 from bokeh.embed import components
 from bokeh.events import ButtonClick
 from bokeh.models import ColumnDataSource, DataTable, TableColumn, PointDrawTool, Spinner, WheelZoomTool,\
-    RadioGroup, CustomJS, Paragraph, Button, Slider, TextInput, Toggle, Div, Tabs, TabPanel, CDSView,\
+    RadioGroup, CustomJS, Paragraph, Button, Slider, Toggle, Div, Tabs, TabPanel, CDSView,\
     GroupFilter, Select, OpenURL
 from bokeh.layouts import column, row
 from bokeh import __version__ as ver
@@ -25,6 +25,7 @@ from astropy.coordinates import SkyCoord, match_coordinates_sky
 from astropy.wcs import WCS
 from bs4 import BeautifulSoup
 from catalogo_gaia import consultar_2mass
+from metadados_fits import ganho_eletronico
 
 from astropy.stats import sigma_clipped_stats
 from photutils.detection import DAOStarFinder
@@ -277,8 +278,6 @@ def plotfits(dirname):
     send_astrometry(cb_obj,selected);
     '''))
 
-    ganho_input = TextInput(title='Ganho e-/ADU (opcional, se não constar nos FITS)', placeholder='Ex.: 1.5')
-
     # o Botão de salvar irá enviar um json para o servidor que irá ler e fazer os procedimentos posteriores
     text4 = Div(text='3. Salve a tabela de table clicando em salvar.')
     salvar = Button(label='Salvar tabela', button_type="success")
@@ -297,8 +296,8 @@ def plotfits(dirname):
     '''))
     
     auto = Button(label='Selecionar estrelas e céu automaticamente', button_type='primary')
-    auto.js_on_click(CustomJS(args=dict(source=source,ref=seletor,ganho=ganho_input,movimento=movimento),code='''
-    selecionar_automaticamente(source,ref,ganho,movimento);
+    auto.js_on_click(CustomJS(args=dict(source=source,ref=seletor,movimento=movimento),code='''
+    selecionar_automaticamente(source,ref,movimento);
     '''))
 
     catalogo_fotometrico = Select(title='Catálogo fotométrico', value='auto',
@@ -311,7 +310,7 @@ def plotfits(dirname):
     print("URL: ", f"{request.url_root}reducao/{dirname}")
     div, script = components(row(column(contrast,spinner,radio_title,radio_group, reset,copiar,auto,salvar, width=300),\
         column(graficos, tabela, sizing_mode='scale_width'),\
-        column(text1,text2,seletor,text3,send_astrometry,ganho_input,movimento,text4,catalogo_fotometrico, reduzir, width=200)))
+        column(text1,text2,seletor,text3,send_astrometry,movimento,text4,catalogo_fotometrico, reduzir, width=200)))
 
     return render_template('plot.html', the_div=div, the_script=script,filename=dirdata['name'],bokeh=ver,dirname=dirname)
 
@@ -791,17 +790,6 @@ def selecionar_automaticamente():
         wx,wy=wcs_header.get('SOLWID'),wcs_header.get('SOLHEI')
         if wx is not None and wy is not None and (int(wx),int(wy)) != (img.shape[1],img.shape[0]):
             return jsonify(erro='A solução WCS refere-se a uma imagem de dimensões diferentes. Use uma referência astrométrica das imagens alinhadas.'),400
-        # A caixa de ganho é opcional na interface: campo vazio não é 0 nem string válida.
-        ganho_manual=req.get('ganho_manual')
-        if ganho_manual is None or str(ganho_manual).strip() == '':
-            ganho_manual=None
-        else:
-            try:
-                ganho_manual=float(ganho_manual)
-            except (ValueError,TypeError):
-                return jsonify(erro='Ganho eletrônico inválido; informe um número positivo em e-/ADU.'),400
-            if not np.isfinite(ganho_manual) or ganho_manual<=0:
-                return jsonify(erro='Ganho eletrônico precisa ser positivo.'),400
         objects=req.get('objetos',[])
         objs=[o for o in objects if o.get('tipo')=='obj']
         referencia_objs=[o for o in objs if o.get('banda')==origem]
@@ -897,21 +885,8 @@ def selecionar_automaticamente():
                 a=np.asarray(a,dtype=np.float64)
                 if a.shape!=img.shape:
                     return jsonify(erro=f'{filename}: dimensões diferentes da referência.'),400
-                gain=head.get('GAIN',head.get('EGAIN'))
-                try:
-                    gain=float(gain)
-                    if not np.isfinite(gain) or gain<=0: gain=None
-                except (ValueError,TypeError): gain=None
-                if gain is None: gain=ganho_manual
-                # O ganho permanece None quando ausente; o SNR será estimado
-                # a partir da dispersão do céu, sem supor ganho eletrônico.
-                if gain is not None:
-                    try:
-                        gain=float(gain)
-                    except (TypeError, ValueError):
-                        return jsonify(erro=f'{filename}: ganho (e-/ADU) inválido.'),400
-                    if not np.isfinite(gain) or gain <= 0:
-                        return jsonify(erro=f'{filename}: ganho (e-/ADU) inválido.'),400
+                # Sem ganho eletrônico confirmado, usa o ruído de céu.
+                gain=ganho_eletronico(head)
                 _,med,sig=sigma_clipped_stats(a,sigma=3)
                 sat=head.get('SATURATE',head.get('SATLEVEL',head.get('MAXLIN')))
                 try: sat=float(sat) if sat is not None else None
@@ -1300,7 +1275,7 @@ def astrometria_mpc(dirname):
             z=exportar(pasta,datadir,tabela,wcs_path,float(session.get('r',datadir.get('r',8))),request.form, fwhm_map=session.get('centroide_fwhm', {}))
             return send_file(z,as_attachment=True,download_name='astrometria_mpc.zip',mimetype='application/zip')
         from metadados_fits import sugerir
-        meta = sugerir(headers, request.args.get('ganho',''))
+        meta = sugerir(headers)
         return render_template('astrometria_mpc.html', dirname=dirname, **meta)
     except (ValueError,KeyError,FileNotFoundError,TypeError,OSError) as exc:
         return f'Não foi possível exportar a astrometria: {exc}',400,{'Content-Type':'text/plain; charset=utf-8'}
