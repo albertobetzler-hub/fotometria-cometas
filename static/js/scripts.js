@@ -283,48 +283,63 @@ function salvar_onclick(source) {
 
 }
 
-function send_astrometry(cb_obj, key, source, selected) {
-    var entry = source.data;
-    var name = `${window.location.pathname}`.split('/')[2];
-    name = name + '/' + selected.value.split(':')[1];
-    const url = window.origin + '/astrometry_net/'+name
-    console.log(url)
-
-    {
-        cb_obj.disabled = true
-        cb_obj.label = 'Solução de placa (aguarde...)'
-        cb_obj.change.emit()
-        fetch(url, {
-            method: "POST",
-            credentials: "include",
-            body: JSON.stringify({api_key:key.value, table:entry}),
-            cache: "no-cache",
-            headers: new Headers({
-                "content-type": "application/json"
-            })
-        })
-        .then(function (response) {
-            if (response.status !== 200) {
-                throw new Error(`HTTP ${response.status}`);
-            }
-            response.json().then(function (data) {
-                console.log(data)
-                if(data['message']!=='OK') {
-                    cb_obj.label = 'Solução de placa (erro)'
-                    cb_obj.active = false
-                    cb_obj.disabled = false
-                    cb_obj.change.emit()
-                }
-                else {
-                    cb_obj.label = 'Solução de placa (concluído)'
-                    cb_obj.disabled = true
-                    cb_obj.change.emit()
-                }
+async function send_astrometry(cb_obj, selected) {
+    if (!cb_obj.active) return;
+    const name = window.location.pathname.split('/')[2] + '/' + selected.value.split(':')[1];
+    const url = window.origin + '/astrometry_net/' + name;
+    let solved = false;
+    let polling = false;
+    cb_obj.disabled = true;
+    selected.disabled = true;
+    cb_obj.label = 'Solução de placa (aguarde...)';
+    cb_obj.change.emit();
+    try {
+        const query = async (poll) => {
+            const response = await fetch(url, {
+                method: "POST",
+                credentials: "include",
+                body: JSON.stringify({poll: poll}),
+                cache: "no-cache",
+                headers: new Headers({"content-type": "application/json"})
             });
-        })
-        .catch(function (error) {
-            console.log("Fetch error: " + error);
-        });
+            if (!response.ok) throw new Error('HTTP ' + response.status);
+            return await response.json();
+        };
+        let data = await query(false);
+        // Até 10 minutos de acompanhamento, sem bloquear um worker do Render.
+        const deadline = Date.now() + 600000;
+        while (data.message === 'PENDING' && Date.now() < deadline) {
+            polling = true;
+            cb_obj.label = 'Solução de placa (aguarde...)';
+            cb_obj.change.emit();
+            await new Promise(resolve => setTimeout(resolve, 5000));
+            if (Date.now() >= deadline) break;
+            try {
+                data = await query(true);
+            } catch (error) {
+                // Consulta de status pode ser repetida; não se reenvia a imagem.
+                console.log('Seiza: consulta pendente:', error);
+            }
+        }
+        if (data.message === 'OK') {
+            solved = true;
+            cb_obj.label = 'Solução de placa (concluído)';
+        } else if (data.message === 'PENDING') {
+            cb_obj.label = 'Solução de placa (pendente)';
+            alert('A solução ainda está pendente. Clique novamente para retomar a consulta.');
+        } else {
+            cb_obj.label = 'Solução de placa (erro)';
+            alert(data.detail || 'Não foi possível resolver a imagem. Tente outra imagem de referência.');
+        }
+    } catch (error) {
+        cb_obj.label = polling ? 'Solução de placa (pendente)' : 'Solução de placa (erro)';
+        alert('Falha de conexão. Clique novamente para tentar ou retomar a solução.');
+        console.log('Solução de placa:', error);
+    } finally {
+        if (!solved) cb_obj.active = false;
+        cb_obj.disabled = solved;
+        selected.disabled = false;
+        cb_obj.change.emit();
     }
 }
 

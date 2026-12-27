@@ -23,8 +23,6 @@ from astropy.time import Time
 
 from astropy.coordinates import SkyCoord, match_coordinates_sky
 from astropy.wcs import WCS
-from astroquery.astrometry_net import AstrometryNet
-from astroquery.exceptions import TimeoutError
 from bs4 import BeautifulSoup
 from catalogo_gaia import consultar_2mass
 
@@ -267,23 +265,22 @@ def plotfits(dirname):
     '''))
 
     # Coluna de requisição
-    text1 = Div(text='<b>Instruções:</b><p>1. Chave do Astrometry.net (opcional, para contingência)')
-    apikey_input = TextInput(title='Apikey do Astrometry.net', placeholder='digite a chave aqui')
+    text1 = Div(text='<b>Instruções:</b>')
 
-    text2 = Div(text='''<p>2. Selecione qual imagem será usada como referência para a\
+    text2 = Div(text='''<p>1. Selecione qual imagem será usada como referência para a\
                 solução astrométrica e para o cálculo das coordenadas celestes</p>''')
     seletor = Select(title='Escolha a imagem de referência', value='fitsV:'+dirdata['fitsV'][0], options=[*session['stats'].keys()])
 
-    text3 = Div(text='3. Clique abaixo pra requisitar a correção WCS')
+    text3 = Div(text='2. Clique abaixo pra requisitar a correção WCS')
     send_astrometry = Toggle(label='Solução de placa', disabled=False)
-    send_astrometry.js_on_click(CustomJS(args=dict(key=apikey_input, source=source, selected=seletor), code='''
-    send_astrometry(cb_obj,key,source,selected);
+    send_astrometry.js_on_click(CustomJS(args=dict(selected=seletor), code='''
+    send_astrometry(cb_obj,selected);
     '''))
 
     ganho_input = TextInput(title='Ganho e-/ADU (opcional, se não constar nos FITS)', placeholder='Ex.: 1.5')
 
     # o Botão de salvar irá enviar um json para o servidor que irá ler e fazer os procedimentos posteriores
-    text4 = Div(text='4. Salve a tabela de table clicando em salvar.')
+    text4 = Div(text='3. Salve a tabela de table clicando em salvar.')
     salvar = Button(label='Salvar tabela', button_type="success")
     salvar.js_on_click(CustomJS(args=dict(source=source), code='''
     salvar_onclick(source);
@@ -314,7 +311,7 @@ def plotfits(dirname):
     print("URL: ", f"{request.url_root}reducao/{dirname}")
     div, script = components(row(column(contrast,spinner,radio_title,radio_group, reset,copiar,auto,salvar, width=300),\
         column(graficos, tabela, sizing_mode='scale_width'),\
-        column(text1,apikey_input,text2,seletor,text3,send_astrometry,ganho_input,movimento,text4,catalogo_fotometrico, reduzir, width=200)))
+        column(text1,text2,seletor,text3,send_astrometry,ganho_input,movimento,text4,catalogo_fotometrico, reduzir, width=200)))
 
     return render_template('plot.html', the_div=div, the_script=script,filename=dirdata['name'],bokeh=ver)
 
@@ -571,54 +568,163 @@ def solve_skysolver(filepath):
     return header
 
 
-def solveplateastrometry(key,data=None,filepath=None):
-    ast = AstrometryNet()
-    ast.api_key = key
-    ast.TIMEOUT = 10
-    try:
-        if data is not None:
-            h = fits.getheader(filepath)
-            return ast.solve_from_source_list(data['x'], data['y'],
-                image_width=h['NAXIS1'], image_height=h['NAXIS2'], solve_timeout=40)
-        return ast.solve_from_image(filepath, force_image_upload=True, solve_timeout=40)
-    except Exception as exc:
-        app.logger.warning('Astrometry.net: %s', exc)
-        return None
+def _submeter_seiza(filepath):
+    """Envie uma cópia apenas para astrometria, sem aceitar WCS anterior."""
+    import requests
+    import tempfile
+    from uuid import UUID
+
+    with fits.open(filepath, memmap=False) as hdul, tempfile.TemporaryFile() as f:
+        # Preserva os pixels. Não envia cartões WCS nem apontamentos presumidos.
+        # O FITS original utilizado na fotometria não é alterado.
+        hdr = fits.Header()
+        for key in ('DATE-OBS', 'EXPTIME', 'FILTERS', 'TELESCOP', 'INSTRUME'):
+            if key in hdul[0].header:
+                hdr[key] = hdul[0].header[key]
+        fits.PrimaryHDU(data=hdul[0].data, header=hdr).writeto(f)
+        f.seek(0)
+        response = requests.post(
+            'https://seiza.fyi/api/v1/solves',
+            files={'file': (os.path.basename(filepath), f, 'application/fits')},
+            data={'options': '{}'},
+            timeout=(20, 45),
+        )
+    response.raise_for_status()
+    result = response.json()
+    # A ID é mantida no servidor; o navegador nunca define a URL do serviço.
+    job_id = str(UUID(result['id']))
+    app.logger.warning('Seiza: submissão %s (%s)', job_id, result.get('status'))
+    return job_id
+
+
+def _consultar_seiza(job_id):
+    import requests
+    from uuid import UUID
+
+    response = requests.get(
+        'https://seiza.fyi/api/v1/solves/' + str(UUID(job_id)),
+        timeout=(15, 20),
+    )
+    # Um identificador expirado não poderá ser retomado.
+    if response.status_code in (404, 410):
+        return {'status': 'failed', 'error': 'Submissão expirada ou indisponível.'}
+    response.raise_for_status()
+    return response.json()
+
+
+def _header_seiza(result, width, height):
+    """Converta o JSON real da API em WCS FITS (CRPIX de base 1)."""
+    solution = result['solution']
+    if (solution['image_width'], solution['image_height']) != (width, height):
+        raise ValueError('Dimensões da solução Seiza incompatíveis com o FITS.')
+    w = solution['wcs']
+    h = fits.Header()
+    h['WCSAXES'] = 2
+    for i in range(2):
+        h[f'CTYPE{i+1}'] = str(w['ctype'][i])
+        h[f'CUNIT{i+1}'] = str(w['cunit'][i])
+        h[f'CRVAL{i+1}'] = float(w['crval'][i])
+        # A API nativa expressa CRPIX em pixels de base zero.
+        h[f'CRPIX{i+1}'] = float(w['crpix'][i]) + 1.0
+        for j in range(2):
+            h[f'CD{i+1}_{j+1}'] = float(w['cd'][i][j])
+    h['RADESYS'] = str(w.get('radesys', 'ICRS'))
+    if w.get('equinox') is not None:
+        h['EQUINOX'] = float(w['equinox'])
+    if not _valid_wcs(h, width, height):
+        raise ValueError('WCS inválido retornado pelo Seiza.')
+    app.logger.warning('Seiza: %s estrelas; RMS=%s arcsec; tempo=%s ms',
+                       solution.get('matched_stars'), solution.get('rms_arcsec'),
+                       result.get('solve_time_ms'))
+    return h
 
 
 @app.route("/astrometry_net/<dirname>/<filename>", methods=["POST"])
 def astrometrysolve(dirname,filename):
+    import fcntl
+
     req = request.get_json() or {}
-    key = str(req.get('api_key') or '').strip()
     if dirname != os.path.basename(session.get('pathname','').rstrip('/')):
         return jsonify(message='Sessão incompatível.'),403
     filepath = os.path.join(session['pathname'],secure_filename(filename))
+    if not os.path.isfile(filepath):
+        return jsonify(message='NO', detail='Imagem não encontrada.'),404
     original = fits.getheader(filepath)
     width, height = original['NAXIS1'], original['NAXIS2']
     session.pop('wcs', None)
-    try:
-        header = solve_skysolver(filepath)
-    except Exception as exc:
-        app.logger.warning('SkySolver: %s', exc)
-        header = None
-    if header is None and key:
-        data = pd.DataFrame(req.get('table',{}))
-        sdata = data[data['tipo']=='src'] if 'tipo' in data else data.iloc[:0]
-        if len(sdata)>=4:
-            header = solveplateastrometry(key,sdata[['x','y']],filepath)
-        if not isinstance(header,fits.Header) or not _valid_wcs(header,width,height):
-            header = solveplateastrometry(key,filepath=filepath)
-    if isinstance(header,fits.Header) and _valid_wcs(header,width,height):
-        # Import only WCS cards, not FITS structural or photometric metadata.
+    pending = filepath + '.seiza-job.json'
+
+    def concluir(header, solver):
+        # Mesmo armazenamento de WCS do aplicativo anterior.
         solution = WCS(header).to_header(relax=True)
-        # Guarda apenas a solução externa, sem misturar cartões WCS originais.
         solution['SOLWID'] = width
         solution['SOLHEI'] = height
         solution_path = filepath + '.solved-wcs'
         fits.PrimaryHDU(header=solution).writeto(solution_path, overwrite=True)
         session['wcs'] = solution_path
-        return jsonify(message='OK')
-    return jsonify(message='NO')
+        return jsonify(message='OK', solver=solver)
+
+    # Protege a submissão única contra cliques/requisições simultâneos.
+    # O lock e a ID ficam na pasta temporária desta redução.
+    with open(pending + '.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if os.path.isfile(pending):
+            try:
+                with open(pending) as f:
+                    job_id = json.load(f)['id']
+            except (OSError, ValueError, KeyError) as exc:
+                app.logger.warning('Seiza: estado pendente inválido: %s', exc)
+                os.remove(pending)
+                return jsonify(message='NO', detail='Consulta pendente inválida. Tente novamente.')
+            try:
+                result = _consultar_seiza(job_id)
+            except Exception as exc:
+                app.logger.warning('Seiza: consulta pendente: %s', exc)
+                return jsonify(message='PENDING', solver='Seiza',
+                               detail='Consulta temporariamente indisponível.')
+            status = result.get('status')
+            if status in ('queued', 'solving'):
+                return jsonify(message='PENDING', solver='Seiza')
+            if status == 'succeeded':
+                try:
+                    header = _header_seiza(result, width, height)
+                    response = concluir(header, 'Seiza')
+                    os.remove(pending)
+                    return response
+                except Exception as exc:
+                    app.logger.warning('Seiza: solução rejeitada: %s', exc)
+                    os.remove(pending)
+                    return jsonify(message='NO', detail='Seiza retornou uma solução inválida.')
+            os.remove(pending)
+            app.logger.warning('Seiza: %s', result.get('error') or status)
+            return jsonify(message='NO',
+                           detail='SkySolver e Seiza não resolveram a imagem. '
+                                  'Tente outra imagem de referência.')
+        if req.get('poll'):
+            # Uma consulta nunca deve criar uma segunda submissão.
+            return jsonify(message='NO', detail='Consulta pendente não encontrada. Tente novamente.')
+
+        # SkySolver continua sendo o primeiro e é mantido sem alterações.
+        try:
+            header = solve_skysolver(filepath)
+        except Exception as exc:
+            app.logger.warning('SkySolver: %s', exc)
+            header = None
+        if isinstance(header, fits.Header) and _valid_wcs(header, width, height):
+            return concluir(header, 'SkySolver')
+
+        # Contingência automática, sem chave e sem índices locais.
+        try:
+            job_id = _submeter_seiza(filepath)
+            with open(pending + '.tmp', 'w') as f:
+                json.dump({'id': job_id}, f)
+            os.replace(pending + '.tmp', pending)
+            return jsonify(message='PENDING', solver='Seiza')
+        except Exception as exc:
+            app.logger.warning('Seiza: falha na submissão: %s', exc)
+            return jsonify(message='NO',
+                           detail='SkySolver não resolveu e não foi possível enviar ao Seiza. '
+                                  'Tente novamente.')
 
 
 def _coluna_numerica_catalogo(coluna):
