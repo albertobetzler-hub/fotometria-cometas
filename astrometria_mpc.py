@@ -1,8 +1,9 @@
 """Exportação astrométrica independente da fotometria.
 
-Usa a WCS resolvida da sessão e reajusta os centroides por imagem. Refina
-a posição de exportação com uma translação robusta relativa ao Gaia DR3
-(época da observação), sem modificar a WCS, os FITS ou data.xlsx.
+Usa a WCS resolvida da sessão e reajusta os centroides por imagem.
+Exporta diretamente as coordenadas da WCS e usa Gaia DR3 (época da
+observação) exclusivamente para validação, sem modificar a WCS,
+os FITS ou data.xlsx.
 """
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
@@ -134,9 +135,9 @@ def _associar(pred, cat, dt):
 
 
 def _ajuste(pred, ref, obj):
-    # Robust translation in the tangent plane centred on the measured
-    # object; no change to original WCS. Validation residuals via
-    # leave-one-out (mediana das demais referências retidas).
+    # Validação da WCS no plano tangente centrado no objeto.
+    # A mediana serve apenas à rejeição robusta de discrepantes e ao
+    # diagnóstico de deslocamento; não é aplicada às coordenadas.
     a=_project(pred[:,0],pred[:,1],*obj)
     b=_project(ref[:,0],ref[:,1],*obj)
     d=b-a
@@ -162,12 +163,12 @@ def _ajuste(pred, ref, obj):
             raise ValueError('Objeto fora da cobertura das referências Gaia.')
     except QhullError as exc:
         raise ValueError('Referências Gaia sem cobertura bidimensional.') from exc
-    loo=np.array([d[i]-np.median(np.delete(d,i,axis=0),axis=0) for i in range(len(d))])
-    rms=np.sqrt(np.mean(loo**2,axis=0))
-    coord=_unproject(delta,*obj)
-    return dict(ra=float(coord[0]),dec=float(coord[1]),n=len(d),
+    # Resíduos do WCS efetivamente exportado, incluindo o deslocamento
+    # sistemático não corrigido; mesmos critérios de seleção de referências.
+    rms=np.sqrt(np.mean(d**2,axis=0))
+    return dict(ra=float(obj[0]),dec=float(obj[1]),n=len(d),
                 dx=float(delta[0]),dy=float(delta[1]),rms_ra=float(rms[0]),
-                rms_dec=float(rms[1]),rms_fit=float(np.sqrt(np.mean(np.sum(loo**2,axis=1)))))
+                rms_dec=float(rms[1]),rms_fit=float(np.sqrt(np.mean(np.sum(d**2,axis=1)))))
 
 
 def _date(value):
@@ -447,11 +448,11 @@ def exportar(pasta, datadir, tabela, wcs_path, raio, form, consulta=None):
             f'Imagens medidas: {len(rows)}\nValidadas: {len(aceitas)}\nLinhas ADES: {len(emitidas)}\n{aviso}\n'
             'Revise as coordenadas, identificação, horários, código MPC e imagens antes de enviar. '
             'Nenhum dado foi submetido ao MPC.\n'
-            'As coordenadas WCS brutas e as corrigidas para exportação estão no CSV. '
+            'As coordenadas exportadas são diretamente as da WCS; ra/dec coincidem com ra_wcs/dec_wcs no CSV. '
             'Centroide: ajuste gaussiano circular em cada FITS, com a posição já medida como contingência. '
             'O método do objeto e as contagens de ajustes das referências estão no CSV. '
-            'Correção: translação mediana robusta em plano tangente; Gaia DR3 propagado por movimento próprio. '
-            'Resíduos de validação leave-one-out em arcsec, RA no plano tangente. '
+            'Gaia DR3 propagado por movimento próprio apenas para validação. dx/dy são deslocamentos medianos diagnósticos, não aplicados. '
+            'Resíduos de validação da WCS sem translação em arcsec, RA no plano tangente. '
             'Não inclui sistemáticos de fotocentro cometário, paralaxe estelar, refração diferencial ou timing. '
             'As incertezas aleatórias estimadas do optocentro são aproximadas. '
             'Não são medidas independentes para imagens com WCS comum.\n'
