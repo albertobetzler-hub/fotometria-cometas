@@ -12,6 +12,7 @@ COLUNAS = ['gaia_id', 'gaia_b', 'gaia_v', 'gaia_r', 'gaia_variabilidade']
 RAIO_ARCSEC = 2.0
 LIMITE = 100000
 VIZIER_SERVIDORES = (
+    ('IDIA', 'vizier.idia.ac.za'),
     ('Harvard', 'vizier.cfa.harvard.edu'),
     ('Strasbourg', 'vizier.cds.unistra.fr'),
 )
