@@ -458,6 +458,7 @@ def recalc_fluxes():
 def centralizar(img, banda, cx, cy):
     """Refina o optocentro dentro da abertura de raio configurado pelo usuário.
 
+    Tenta o ajuste gaussiano circular; se inválido, usa o centro de luz anterior.
     O clique é a estimativa inicial; o cálculo utiliza somente os pixels
     internos ao círculo desse raio. Se não houver sinal confiável ou ocorrer
     deslocamento excessivo, preserva a posição indicada pelo observador.
@@ -467,6 +468,11 @@ def centralizar(img, banda, cx, cy):
     r = float(session.get('r', 8))
     if not (np.isfinite(cx) and np.isfinite(cy) and np.isfinite(r) and r > 0):
         return cx, cy
+    from centroides_gaussianos import ajustar_gaussiana
+    ajuste = ajustar_gaussiana(img, cx, cy, r)
+    if ajuste is not None:
+        return ajuste['x'], ajuste['y']
+    # Contingência: código anterior de centralização, sem mudanças.
     h, w = img.shape
     half = int(np.ceil(r))
     x1, x2 = max(0, int(np.floor(cx))-half), min(w, int(np.floor(cx))+half+2)

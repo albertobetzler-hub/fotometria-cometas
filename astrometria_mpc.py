@@ -1,6 +1,6 @@
 """Exportação astrométrica independente da fotometria.
 
-Usa SOMENTE a WCS resolvida da sessão e os centroides já medidos. Refina
+Usa a WCS resolvida da sessão e reajusta os centroides por imagem. Refina
 a posição de exportação com uma translação robusta relativa ao Gaia DR3
 (época da observação), sem modificar a WCS, os FITS ou data.xlsx.
 """
@@ -14,6 +14,7 @@ import re
 import numpy as np
 import pandas as pd
 from scipy.spatial import cKDTree, ConvexHull, QhullError
+from centroides_gaussianos import ajustar_gaussiana
 
 LOG = logging.getLogger('gunicorn.error')
 ARCSEC = 180.0 / np.pi * 3600.0
@@ -240,9 +241,8 @@ def _world(w, xy):
     return result
 
 
-def _centroid_error(img, x, y, r, gain, w, obj):
-    # Estimate random photocentre error by first-order propagation through
-    # the centre of light. No refit/recentering of the measured object.
+def _centroid_error(img, x, y, r, gain, w, obj, gauss=None):
+    # Propagação de ruído pelo modelo gaussiano ou centro de luz anterior.
     h,ww=img.shape; outer=2*r+2
     if min(x,y,ww-1-x,h-1-y)<outer:
         raise ValueError('Optocentro perto da borda; incerteza não estimável.')
@@ -257,13 +257,23 @@ def _centroid_error(img, x, y, r, gain, w, obj):
     bg=float(np.median(sky)); sig=float(1.4826*np.median(abs(sky-bg)))
     if sig<=0 or not np.isfinite(sig):
         raise ValueError('Ruído local não estimável.')
-    signal=np.maximum(z[inside]-bg,0.)
-    total=float(np.sum(signal))
-    if total<=0: raise ValueError('Sinal do optocentro não positivo.')
-    var=np.full_like(signal,sig**2)
-    if gain is not None: var+=signal/gain
-    deriv=np.column_stack((xx[inside]-x,yy[inside]-y))/total
-    cov=deriv.T@(var[:,None]*deriv)
+    if gauss is not None:
+        # Covariância linearizada do ajuste por mínimos quadrados não
+        # ponderados: J+ diag(var) (J+)^T, incluindo os parâmetros de
+        # largura, amplitude e fundo como parâmetros livres.
+        signal=gauss['signal']
+        var=np.full_like(signal,sig**2)
+        if gain is not None: var+=signal/gain
+        deriv=np.linalg.pinv(gauss['jac'])[:2,:]
+        cov=(deriv*var[None,:])@deriv.T
+    else:
+        signal=np.maximum(z[inside]-bg,0.)
+        total=float(np.sum(signal))
+        if total<=0: raise ValueError('Sinal do optocentro não positivo.')
+        var=np.full_like(signal,sig**2)
+        if gain is not None: var+=signal/gain
+        deriv=np.column_stack((xx[inside]-x,yy[inside]-y))/total
+        cov=deriv.T@(var[:,None]*deriv)
     # Local WCS Jacobian, including pixel orientation and cos(dec).
     pts=np.array([[x+0.5,y],[x-0.5,y],[x,y+0.5],[x,y-0.5]])
     coords=_world(w,pts); p=_project(coords[:,0],coords[:,1],*obj)
@@ -367,6 +377,13 @@ def exportar(pasta, datadir, tabela, wcs_path, raio, form, consulta=None):
                 xy=ob[['x','y']].to_numpy(float)[0]
                 if not np.isfinite(xy).all() or not (0<=xy[0]<width and 0<=xy[1]<height):
                     raise ValueError('Optocentro inválido.')
+                row.update(x_fotometria=xy[0], y_fotometria=xy[1])
+                gauss_obj=ajustar_gaussiana(img,*xy,raio)
+                if gauss_obj is not None:
+                    xy=np.array([gauss_obj['x'],gauss_obj['y']],float)
+                    row['metodo_centroide']='Gaussiana 2D'
+                else:
+                    row['metodo_centroide']='Posição já medida (contingência)'
                 obj=_world(w,xy[None,:])[0]
                 row.update(x=xy[0], y=xy[1], ra_wcs=obj[0], dec_wcs=obj[1])
                 t,origem=instante_central(h,form.get('convencao',''))
@@ -376,7 +393,16 @@ def exportar(pasta, datadir, tabela, wcs_path, raio, form, consulta=None):
                 ref=tab[tab.tipo=='src'][['x','y']].apply(pd.to_numeric,errors='coerce')
                 ref=ref[np.isfinite(ref).all(axis=1)&ref.x.between(0,width-1)&ref.y.between(0,height-1)].drop_duplicates()
                 if len(ref)<MIN_REFS: raise ValueError('Poucas referências medidas nesta imagem.')
-                pred=_world(w,ref.to_numpy(float))
+                ref_xy=ref.to_numpy(float).copy()
+                n_gauss=0
+                for i,(x,y) in enumerate(ref_xy):
+                    gref=ajustar_gaussiana(img,x,y,raio)
+                    if gref is not None:
+                        ref_xy[i]=gref['x'],gref['y']
+                        n_gauss+=1
+                row.update(n_centroides_gaussianos=n_gauss,
+                           n_centroides_contingencia=len(ref_xy)-n_gauss)
+                pred=_world(w,ref_xy)
                 a,b=_associar(pred,catalogo,t)
                 fit=_ajuste(a,b,obj)
                 row.update(fit)
@@ -392,7 +418,7 @@ def exportar(pasta, datadir, tabela, wcs_path, raio, form, consulta=None):
                     if any(k in comment for k in ('e-/adu','electron/adu','electrons/adu','e/adu')):
                         gain=_positive(h['GAIN'])
                 try:
-                    sigma=_centroid_error(np.asarray(img,float),*xy,raio,gain,w,obj)
+                    sigma=_centroid_error(np.asarray(img,float),*xy,raio,gain,w,obj,gauss=gauss_obj)
                     row.update(sigma_optocentro_ra=float(sigma[0]),sigma_optocentro_dec=float(sigma[1]))
                     if gain is not None:
                         row.update(rmsRA=float(np.hypot(fit['rms_ra'],sigma[0])),
@@ -422,6 +448,8 @@ def exportar(pasta, datadir, tabela, wcs_path, raio, form, consulta=None):
             'Revise as coordenadas, identificação, horários, código MPC e imagens antes de enviar. '
             'Nenhum dado foi submetido ao MPC.\n'
             'As coordenadas WCS brutas e as corrigidas para exportação estão no CSV. '
+            'Centroide: ajuste gaussiano circular em cada FITS, com a posição já medida como contingência. '
+            'O método do objeto e as contagens de ajustes das referências estão no CSV. '
             'Correção: translação mediana robusta em plano tangente; Gaia DR3 propagado por movimento próprio. '
             'Resíduos de validação leave-one-out em arcsec, RA no plano tangente. '
             'Não inclui sistemáticos de fotocentro cometário, paralaxe estelar, refração diferencial ou timing. '
