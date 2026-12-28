@@ -217,7 +217,69 @@ def _variaveis(name, cat, dados, utc):
     return info
 
 
-def investigar(pasta, datadir, wcs_path, raio, codigo='', convencao='', consulta_catalogo=None, skybot=None):
+def _candidatos(gaia,vsx,table,images,refdados,mov,status,raio):
+    """Inventário de detecções sem contraparte posicional, não descobertas.
+    Comparação com Gaia/VSX/SkyBoT só quando as consultas foram confirmadas.
+    Agrupa apenas fontes coincidentes em posições; não presume movimento.
+    """
+    from fotometria_variaveis import deslocamento
+    if gaia is None or vsx is None or gaia.empty:
+        return [],[],['Catálogos incompletos: busca de candidatos não confirmada.']
+    wref,shape,_,tol,_,ref=refdados
+    g=gaia.copy()
+    for c in ('RA_ICRS','DE_ICRS','pmRA','pmDE'):
+        g[c]=pd.to_numeric(g[c],errors='coerce')
+    g=g.dropna(subset=['RA_ICRS','DE_ICRS']).fillna({'pmRA':0.,'pmDE':0.})
+    v=vsx[['RAJ2000','DEJ2000']].apply(pd.to_numeric,errors='coerce').dropna().to_numpy(float)
+    targets=[]; rows=[]; avisos=[]
+    for f,z in images.items():
+        if not any(a['servico']=='SkyBoT' and a['imagem']==f and a['status']=='OK' for a in status):
+            avisos.append(f'{f}: SkyBoT não confirmado; candidatos não classificados.')
+            continue
+        xy,sc,_=z['det']
+        if not len(xy) or z['utc'] is None: continue
+        key=table.loc[table.banda.str.endswith(':'+f),'banda'].iloc[0]
+        try:
+            shared=z['origem'].startswith('WCS compartilhada')
+            norm=xy-deslocamento(table,ref,key) if shared else xy
+            coords=wref.pixel_to_world(norm[:,0],norm[:,1]).icrs if shared else sc
+            pos=_propagar(g,z['utc'])
+            # Não interpretar detecções fora do campo consultado como novas fontes.
+            cx,cy=wref.world_to_pixel(coords)
+            dentro=(cx>=0)&(cy>=0)&(cx<shape[1])&(cy<shape[0])
+            known=np.vstack([pos,v])
+            # Teste em coordenadas unitárias para evitar problemas de RA=0.
+            tree=cKDTree(_xyz(known[:,0],known[:,1]))
+            d,_=tree.query(_xyz(coords.ra.deg,coords.dec.deg))
+            # Margem conservadora para registro relativo / deslocamento.
+            lim=max(tol,3.)
+            sep=2*np.arcsin(np.clip(d/2,0,1))*180/np.pi*3600
+            obj=table.loc[table.banda.eq(key)&table.tipo.eq('obj'),['x','y']].to_numpy(float)
+            for j in np.flatnonzero((sep>lim)&dentro):
+                if len(obj) and np.min(np.linalg.norm(obj-xy[j],axis=1))<2*raio: continue
+                if min(xy[j][0],xy[j][1],shape[1]-1-xy[j][0],shape[0]-1-xy[j][1])<raio+1: continue
+                point=coords[j]
+                if any(point.separation(SkyCoord(a['ra_prevista_deg']*u.deg,a['dec_prevista_deg']*u.deg)).arcsec
+                       <= max(lim,a['raio_associacao_arcsec']) for a in mov if a['imagem']==f):
+                    continue
+                pairs=[t for t in targets if point.separation(t['coord']).arcsec<=lim and f not in t['seeds']]
+                if len(pairs)>1: continue
+                if pairs: t=pairs[0]
+                else:
+                    t=dict(identificacao=f'Candidato {len(targets)+1:03d}',classe='Sem contraparte',catalogo='Busca no campo',
+                           vsx=False,seeds={},coord=point)
+                    targets.append(t)
+                t['seeds'][f]=xy[j]
+                rows.append(dict(identificacao=t['identificacao'],imagem=f,UTC=z['utc'].isoformat(),
+                                 x=xy[j][0],y=xy[j][1],ra_deg=point.ra.deg,dec_deg=point.dec.deg,
+                                 separacao_catalogo_arcsec=sep[j],
+                                 status='Sem associação catalogada; revisar imagem e referência histórica'))
+        except (ValueError,KeyError,IndexError,TypeError) as exc:
+            avisos.append(f'{f}: busca de candidatos incompleta: {exc}')
+    return targets,rows,avisos
+
+
+def investigar(pasta, datadir, wcs_path, raio, codigo='', convencao='', consulta_catalogo=None, skybot=None, fotometria=None):
     """Retorna Excel com catálogos conhecidos, por campo/instante, e diagnóstico."""
     pasta, wcs_path = Path(pasta), Path(wcs_path)
     codigo = str(codigo or '').strip().upper()
@@ -250,6 +312,8 @@ def investigar(pasta, datadir, wcs_path, raio, codigo='', convencao='', consulta
     refdados = wref,refimg.shape,det,tol,err,ref
     del refimg
     var,mov,status = [],[],[]
+    catalogos_campo = {}
+    imagens_fotometria = {}
     deadline = time.monotonic()+100
     def consultar_movel(filtro,filename,w,shape,c,radius,tol,utc,det,err,origem):
         if time.monotonic()>deadline:
@@ -283,7 +347,10 @@ def investigar(pasta, datadir, wcs_path, raio, codigo='', convencao='', consulta
                 continue
             try:
                 img,hdr = fits.getdata(pasta/filename,header=True)
-                utc,_ = instante_central(hdr,convencao)
+                try:
+                    utc,_ = instante_central(hdr,convencao)
+                except (ValueError,TypeError,OverflowError):
+                    utc=None
                 if filename==ref:
                     w,shape,det,tol,err,_ = refdados
                     origem='WCS própria (referência)'
@@ -304,6 +371,8 @@ def investigar(pasta, datadir, wcs_path, raio, codigo='', convencao='', consulta
                     shape=img.shape
                     det,err=detectar(img,w)
                 cc,rr,tt = _geometria(w,shape)
+                if fotometria is not None:
+                    imagens_fotometria[filename] = dict(w=w,det=det,utc=utc,hdr=hdr,origem=origem)
                 if err:
                     status.append(dict(servico='Detecção',imagem=filename,status='Indisponível',detalhe=err))
                 jobs.append((filename,pool.submit(consultar_movel,filtro,filename,w,shape,cc,rr,tt,utc,det,err,origem)))
@@ -314,6 +383,7 @@ def investigar(pasta, datadir, wcs_path, raio, codigo='', convencao='', consulta
                 cat,servidor = f.result()
                 rows = _variaveis(label,cat,refdados,utc_ref)
                 var.extend(rows)
+                catalogos_campo[label]=cat
                 status.append(dict(servico=label,imagem=ref,status='OK',fontes_no_campo=len(rows),detalhe=servidor))
             except Exception as exc:
                 status.append(dict(servico=label,imagem=ref,status='Falha',detalhe=str(exc)))
@@ -325,7 +395,7 @@ def investigar(pasta, datadir, wcs_path, raio, codigo='', convencao='', consulta
             except Exception as exc:
                 status.append(dict(servico='SkyBoT',imagem=filename,status='Falha',detalhe=str(exc)))
     notas = [
-        ('Escopo','Inventário de variáveis conhecidas e objetos móveis conhecidos. Não pesquisa novas fontes.'),
+        ('Escopo','Variáveis, objetos móveis conhecidos e detecções sem contraparte catalogada. Não confirma transientes ou movimentos desconhecidos.'),
         ('Variáveis','Uma consulta Gaia e VSX na imagem de referência. Linhas dos dois catálogos podem representar a mesma estrela. VSX inclui suspeitas.'),
         ('Detecção','DAOStarFinder sobre a imagem, independente das seleções fotométricas. Fontes estendidas, saturadas ou fracas podem não ser detectadas.'),
         ('Associação','Proximidade posicional não equivale a identificação confirmada. Margem base: maior de 2 arcsec e 1,5 pixel; SkyBoT inclui o erro de efeméride informado.'),
@@ -336,18 +406,55 @@ def investigar(pasta, datadir, wcs_path, raio, codigo='', convencao='', consulta
         ('Serviços','Consulte a aba Consultas: falha/consulta não efetuada não significa ausência de objetos.'),
         ('Limitação','Não é confirmação de descoberta nem submissão automática; revise as imagens.'),
     ]
+    medidas, linhas, alertas_foto = pd.DataFrame(), [], []
+    candidatos_rows=[]
+    if fotometria is not None:
+        from fotometria_variaveis import medir_variaveis, COLUMNS
+        medidas = pd.DataFrame(columns=COLUMNS)
+        try:
+            tabela = fotometria.get('tabela')
+            if tabela is None or tabela.empty:
+                raise ValueError('Salve/selecione as estrelas e o céu na página principal para medir as variáveis.')
+            candidatos,candidatos_rows,avisos_candidatos = _candidatos(catalogos_campo.get('Gaia DR3'),catalogos_campo.get('AAVSO VSX'),tabela,imagens_fotometria,refdados,mov,status,raio)
+            medidas, linhas, alertas_foto = medir_variaveis(
+                pasta,datadir,tabela,var,refdados,imagens_fotometria,raio,
+                obs_code=fotometria.get('obs_code',''),mode=fotometria.get('mode','rgb'),
+                ganho=fotometria.get('ganho'),centroide_fwhm=fotometria.get('centroide_fwhm'),
+                resultados=fotometria.get('resultados'),mov=mov,candidatos=candidatos,
+                vsx_ok=any(s['servico']=='AAVSO VSX' and s['status']=='OK' for s in status))
+            alertas_foto.extend(avisos_candidatos)
+        except (ValueError,TypeError,KeyError,OSError,OverflowError) as exc:
+            alertas_foto.append(str(exc))
+        notas.extend([
+            ('Fotometria adicional','Mesma seleção de referências e mesmos coeficientes do objeto por exposição e catálogo. Sem ajuste novo ou check reservada.'),
+            ('Filtros','Magnitudes BVR com as equações existentes. Magnitudes sem correção de cor, quando faltam bandas, são apenas diagnósticas.'),
+            ('Incerteza','DP das estimativas por referência e erro estimado de fluxo e calibração. Sem ganho, não inclui Poisson da fonte; incerteza parcial informada.'),
+            ('Candidatos','Detecções sem contraparte Gaia/VSX/SkyBoT, sujeitas a artefatos, incompletude e erros de posição. Não constitui busca validada de movimentos desconhecidos ou transientes; requer imagens de outras épocas.'),
+            ('AAVSO','Rascunho para associações VSX; conferir filtros BVR; sem check independente. TXT somente com filtros confirmados e código AAVSO. Revisar antes de enviar; nenhuma submissão automática.')])
     out=BytesIO()
     with pd.ExcelWriter(out,engine='openpyxl') as writer:
-        for sheet,frame in [('Variaveis',pd.DataFrame(var,columns=VAR_COLS)),
+        quadros_objeto=dict(fotometria.get('quadros_objeto',{})) if fotometria is not None else {}
+        if fotometria is not None:
+            from fotometria_variaveis import COLUMNS
+            principal=fotometria.get('principal',pd.DataFrame(columns=COLUMNS))
+            quadros_objeto['Fotometria']=pd.concat([principal,medidas],ignore_index=True)
+        for sheet,frame in list(quadros_objeto.items())+[('Variaveis' ,pd.DataFrame(var,columns=VAR_COLS)),
                             ('Objetos moveis',pd.DataFrame(mov,columns=MOV_COLS)),
                             ('Consultas',pd.DataFrame(status,columns=['servico','imagem','status','fontes_no_campo','detalhe'])),
-                            ('Notas',pd.DataFrame(notas,columns=['Item','Descricao']))]:
+                            ('Notas',pd.DataFrame(notas,columns=['Item','Descricao']))] + (
+                            [('Candidatos campo',pd.DataFrame(candidatos_rows)),
+                             ('AAVSO',pd.DataFrame(linhas,columns=__import__('fotometria_variaveis').AAVSO_COLUMNS)),
+                             ('Alertas fotometria',pd.DataFrame({'alerta':alertas_foto}))] if fotometria is not None else []):
             # Não interpretar nomes externos como fórmulas no Excel.
+            frame=frame.copy()
             for col in frame.select_dtypes(include='object'):
+                if sheet in quadros_objeto and sheet != 'Fotometria': continue
                 frame[col]=frame[col].map(lambda v: "'"+v if isinstance(v,str) and v.startswith(('=','+','-','@')) else v)
             frame.to_excel(writer,sheet_name=sheet,index=False)
             ws=writer.sheets[sheet]
             ws.freeze_panes='A2'
             ws.auto_filter.ref=ws.dimensions
     out.seek(0)
+    if fotometria is not None:
+        return out, medidas, linhas, alertas_foto, var, mov, status
     return out

@@ -1,28 +1,61 @@
-<!DOCTYPE html>
-<html lang="pt-BR">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Investigar campo</title>
-</head>
-<body style="font-family:system-ui,sans-serif;max-width:580px;margin:32px auto;padding:0 16px">
-  <h2>Investigar campo</h2>
-  <p>Variáveis conhecidas (Gaia e AAVSO/VSX) e asteroides/cometas conhecidos (SkyBoT). A fotometria e a astrometria existentes não são alteradas.</p>
-  <form method="post" onsubmit="this.querySelector('button').disabled=true;this.querySelector('button').textContent='Consultando...';setTimeout(()=>{this.querySelector('button').disabled=false;this.querySelector('button').textContent='Baixar relatório Excel'},15000)">
-    <p><label for="codigo">Código MPC do observatório (opcional)</label><br>
-      <input id="codigo" name="codigo" value="{{ codigo }}" maxlength="3" pattern="[A-Za-z0-9]{3}" autocomplete="off"></p>
-    <p>Se não informado, o SkyBoT calcula posições geocêntricas, que podem diferir das observadas. Confirme o código quando disponível.</p>
-    {% if precisa_convencao %}
-    <p><label for="convencao">DATE-OBS indica</label><br>
-      <select name="convencao" id="convencao" required>
-        <option value="">Escolha</option>
-        <option value="inicio">Início da exposição</option>
-        <option value="meio">Meio da exposição</option>
-        <option value="fim">Fim da exposição</option>
-      </select></p>
-    {% endif %}
-    <button type="submit">Baixar relatório Excel</button>
-  </form>
-  <p>As associações são candidatas posicionais, não confirmações de descobertas. Consulte a aba Consultas para verificar falhas de serviços.</p>
-</body>
-</html>
+{% if resultado %}
+<section id="resultado-campo">
+  <h3>Investigação do campo</h3>
+  <p>{{ variaveis|length }} entradas de variáveis nos catálogos; {{ mov|length }} registros de objetos móveis conhecidos por exposição.</p>
+  <details><summary>Variáveis catalogadas</summary>
+    <div style="overflow-x:auto"><table border="1" cellpadding="4"><thead><tr><th>Identificação</th><th>Catálogo</th><th>Classe</th><th>Associação</th></tr></thead>
+    <tbody>{% for row in variaveis %}<tr><td>{{ row.identificacao }}</td><td>{{ row.catalogo }}</td><td>{{ row.tipo }}</td><td>{{ row.associacao }}</td></tr>{% endfor %}</tbody></table></div>
+  </details>
+  <details><summary>Objetos móveis conhecidos</summary>
+    <div style="overflow-x:auto"><table border="1" cellpadding="4"><thead><tr><th>Objeto</th><th>Imagem</th><th>Associação</th></tr></thead>
+    <tbody>{% for row in mov %}<tr><td>{{ row.identificacao }}</td><td>{{ row.imagem }}</td><td>{{ row.associacao }}</td></tr>{% endfor %}</tbody></table></div>
+  </details>
+  <details><summary>Consultas e serviços</summary><ul>{% for row in consultas %}<li>{{ row.servico }} / {{ row.imagem }}: {{ row.status }} {{ row.detalhe|default('') }}</li>{% endfor %}</ul></details>
+  <h3>Fotometria do objeto e do campo</h3>
+  {% if alertas %}<ul>{% for a in alertas %}<li>{{ a }}</li>{% endfor %}</ul>{% endif %}
+  <p>{{ medidas|length }} registros de medição; {{ exportaveis }} elegíveis para revisão AAVSO.</p>
+  <p><a href="{{ url_for('investigar_campo',dirname=dirname,baixar=nome_relatorio) }}">Baixar arquivo de fotometria completo</a>
+  {% if tem_aavso %} | <a href="{{ url_for('investigar_campo',dirname=dirname,baixar='aavso.txt') }}">Baixar rascunho AAVSO (.txt)</a>{% elif not obs_code %} | Informe o código AAVSO para gerar o rascunho AAVSO.{% endif %}</p>
+  {% if medidas %}
+  <div style="overflow-x:auto">
+  <table style="border-collapse:collapse;width:100%;font-size:0.9rem" border="1" cellpadding="5">
+    <thead><tr><th>Fonte</th><th>Classe</th><th>Calibração</th><th>JD (UTC)</th><th>Filtro</th><th>Mag</th><th>DP</th><th>Erro estimado</th><th>SNR</th><th>Estado</th><th>Alertas</th></tr></thead>
+    <tbody>{% for row in medidas %}
+    <tr><td>{{ row.estrela }}</td><td>{{ row.classe }}</td><td>{{ row.calibracao }}</td><td>{{ '%.7f'|format(row.JD_UTC) if row.JD_UTC is not none else '—' }}</td><td>{{ row.filtro }}</td>
+      <td>{{ '%.3f'|format(row.magnitude) if row.magnitude is not none else '—' }}</td>
+      <td>{{ '%.3f'|format(row.dp_calibracao) if row.dp_calibracao is not none else '—' }}</td>
+      <td>{{ '%.3f'|format(row.incerteza_mag) if row.incerteza_mag is not none else '—' }}</td>
+      <td>{{ '%.1f'|format(row.SNR) if row.SNR is not none else '—' }}</td>
+      <td>{{ row.status }}</td><td>{{ row.alertas }}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+  <small>Erro estimado: sem ganho conhecido, não inclui o ruído de Poisson da fonte. DP do objeto preservado.</small>
+  {% endif %}
+  <p>As identificações são associações posicionais. Confira as fontes, a calibração e os alertas antes de enviar ao AAVSO. Nenhum dado é enviado automaticamente.</p>
+</section>
+{% else %}
+<form id="form-campo" method="post" action="{{ url_for('investigar_campo',dirname=dirname) }}">
+  <h3>Investigar campo / AAVSO</h3>
+  <p><label>Código do observador AAVSO
+    <input name="obs_code" maxlength="12" pattern="[A-Za-z0-9]{1,12}" autocomplete="off" placeholder="Opcional para medir"></label></p>
+  <p><label>Código MPC do observatório
+    <input name="codigo" value="{{ codigo }}" maxlength="3" pattern="[A-Za-z0-9]{3}" autocomplete="off" placeholder="Opcional"></label>
+    <small>Sem código, SkyBoT usa o geocentro.</small></p>
+  <p><label>Sistema dos filtros
+    <select name="mode">
+      <option value="">Não confirmado (medir sem rascunho AAVSO)</option>
+      <option value="rgb">RGB de imageamento (apenas diagnóstico BVR)</option>
+      <option value="bvr">Johnson B/V e Cousins R (B, V, R)</option>
+    </select></label></p>
+  <p><label>Ganho (e⁻/ADU) <input name="ganho" type="number" min="0.000001" step="any" placeholder="Se ausente no FITS"></label>
+    <small>Sem ganho, a estimativa de erro não inclui o ruído de Poisson da fonte.</small></p>
+  {% if precisa_convencao %}
+  <p><label>DATE-OBS indica
+    <select name="convencao" required>
+      <option value="">Escolha</option><option value="inicio">Início</option><option value="meio">Meio</option><option value="fim">Fim</option>
+    </select></label></p>
+  {% endif %}
+  <button type="submit">Investigar e medir o campo</button>
+  <span role="status" aria-live="polite"></span>
+</form>
+{% endif %}

@@ -307,10 +307,14 @@ def plotfits(dirname):
                                            catalogo=catalogo_fotometrico), code='''
     salvar_e_reduzir(source,base,dirname,catalogo.value);
     '''))
+    investigar_btn = Button(label='Investigar campo', button_type='primary')
+    investigar_btn.js_on_click(CustomJS(args=dict(source=source,base=request.url_root,dirname=dirname,catalogo=catalogo_fotometrico),code="""
+    salvar_e_investigar(source,base,dirname,catalogo.value);
+    """))
     print("URL: ", f"{request.url_root}reducao/{dirname}")
     div, script = components(row(column(contrast,spinner,radio_title,radio_group, reset,copiar,auto,salvar, width=300),\
         column(graficos, tabela, sizing_mode='scale_width'),\
-        column(text1,text2,seletor,text3,send_astrometry,movimento,text4,catalogo_fotometrico, reduzir, width=200)))
+        column(text1,text2,seletor,text3,send_astrometry,movimento,text4,catalogo_fotometrico, reduzir, investigar_btn, width=200)))
 
     return render_template('plot.html', the_div=div, the_script=script,filename=dirdata['name'],bokeh=ver,dirname=dirname)
 
@@ -1119,8 +1123,98 @@ def uploaded_file(pathname,filename):
 from reducao_cientifica import processar
 
 
+def _fotometria_completa(pasta,datadir,table,quadros,resultados,opcoes,painel,dirname):
+    from io import BytesIO
+    from flask import send_file
+    from pathlib import Path
+    from tempfile import NamedTemporaryFile
+    from investigar_campo import investigar
+    from fotometria_variaveis import COLUMNS,AAVSO_COLUMNS,formato_aavso,_noise,_num
+    from astrometria_mpc import instante_central
+    from metadados_fits import sugerir
+    nome='comparacao_2mass_gaia.xlsx' if opcoes.get('catalogo')=='gaia' else 'reducao_reformulada.xlsx'
+    gain=opcoes.get('ganho','')
+    ganho=float(gain) if gain else None
+    if ganho is not None and (not np.isfinite(ganho) or ganho<=0):
+        raise ValueError('Ganho eletrônico deve ser positivo.')
+    code=opcoes.get('obs_code','').strip().upper()
+    import re
+    if code and not re.fullmatch(r'[A-Z0-9]{1,12}',code):
+        raise ValueError('Código de observador AAVSO inválido.')
+    modo=opcoes.get('mode','')
+    if modo not in ('','rgb','bvr'):
+        raise ValueError('Sistema de filtros inválido.')
+    convencao=opcoes.get('convencao','')
+    headers={f:fits.getheader(pasta/f) for b in BANDAS for f in datadir.get(b,[])}
+    codigo=opcoes.get('codigo') or sugerir(list(headers.values()))['codigo']
+    principal=[]
+    for label,res in resultados.items():
+        for _,row in res['Resumo'].iterrows():
+            b=row.grandeza; i=int(row.exposicao)
+            if b not in ('B','V','R'): continue
+            f=datadir['fits'+b][i-1]
+            h=headers[f]
+            try:
+                utc,_=instante_central(h,convencao)
+                jd=Time(utc).jd
+            except (ValueError,TypeError,OverflowError):
+                utc=jd=None
+            med=res['Medicoes'].loc[res['Medicoes'].exposicao.eq(i)&res['Medicoes'].filtro.eq('fits'+b)&res['Medicoes'].tipo.eq('obj')].iloc[0]
+            g=ganho if ganho is not None else ganho_eletronico(h)
+            snr=None
+            try:
+                snr,_=_noise(float(med.flux_liquido),float(med.ceu_dp_amostral),int(med.n_ceu),g)
+            except (ValueError,TypeError): pass
+            cat=res['Catalogo'].loc[res['Catalogo'].exposicao.eq(i),'catalogo'].iloc[0] if 'Catalogo' in res else label
+            principal.append(dict(estrela=str(h.get('OBJECT','Objeto principal')),classe='Objeto principal',
+                catalogo='Objeto selecionado',calibracao=cat,grupo=i,imagem=f,filtro=b,
+                filtro_FITS=str(h.get('FILTER','')),JD_UTC=jd,UTC=utc.isoformat() if utc else '',
+                x=med.x,y=med.y,fluxo_liquido_ADU=med.flux_liquido,m_inst=med.m_inst,
+                SNR=snr,ganho_e_ADU=g,magnitude=row.mediana,dp_calibracao=row.dp_amostral,
+                n_referencias=len(res['Referencias'].loc[res['Referencias'].exposicao.eq(i)]),
+                status='Redução original',alertas='DP original das estimativas; '+('SNR parcial (ganho desconhecido).' if g is None else '')))
+    principal=pd.DataFrame(principal,columns=COLUMNS)
+    try:
+        wcs_path=Path(session.get('wcs','')).resolve()
+        if wcs_path.parent!=pasta or not wcs_path.name.endswith('.solved-wcs') or not wcs_path.is_file():
+            raise ValueError('Solução de placa não disponível; investigação do campo não efetuada.')
+        livro,medidas,linhas,avisos,variaveis,mov,consultas=investigar(
+            pasta,datadir,wcs_path,float(session.get('r',datadir.get('r',8))),codigo,convencao,
+            fotometria=dict(tabela=table,resultados=resultados,quadros_objeto=quadros,
+                principal=principal,obs_code=code,mode=modo,ganho=ganho,
+                centroide_fwhm=session.get('centroide_fwhm',{})))
+    except Exception as exc:
+        # Uma falha na investigação jamais impede a entrega da redução original.
+        app.logger.exception('Investigação complementar indisponível')
+        medidas=pd.DataFrame(columns=COLUMNS);linhas=[];variaveis=[];mov=[]
+        avisos=[str(exc)];consultas=[dict(servico='Campo',status='Falha',detalhe=str(exc))]
+        livro=BytesIO()
+        with pd.ExcelWriter(livro,engine='openpyxl') as wr:
+            for sheet,frame in {**quadros,'Fotometria':principal,'Consultas':pd.DataFrame(consultas),
+                                'Alertas fotometria':pd.DataFrame({'alerta':avisos}),
+                                'AAVSO':pd.DataFrame(columns=AAVSO_COLUMNS)}.items():
+                frame.to_excel(wr,sheet_name=sheet,index=False)
+        livro.seek(0)
+    def gravar(nome,conteudo):
+        with NamedTemporaryFile(dir=pasta,delete=False) as f:
+            tmp=f.name
+            f.write(conteudo)
+        os.replace(tmp,pasta/nome)
+    gravar(nome,livro.getvalue())
+    if not painel:
+        return send_file(pasta/nome,as_attachment=True,download_name=nome)
+    arquivo=formato_aavso(linhas,code) if modo=='bvr' else None
+    if arquivo is not None: gravar('aavso.txt',arquivo)
+    elif (pasta/'aavso.txt').exists(): (pasta/'aavso.txt').unlink()
+    todas=pd.concat([principal,medidas],ignore_index=True)
+    return render_template('investigar_campo.html',dirname=dirname,resultado=True,nome_relatorio=nome,
+        medidas=todas.astype(object).where(pd.notna(todas),None).to_dict('records'),
+        alertas=avisos,exportaveis=len(linhas),tem_aavso=arquivo is not None,
+        obs_code=code,variaveis=variaveis,mov=mov,consultas=consultas)
+
+
 @app.route('/reducao/<dirname>')
-def reducao(dirname):
+def reducao(dirname, opcoes=None, painel=False):
     """Gera livro Excel com medições, diagnósticos e estatísticas."""
     from pathlib import Path
     from flask import send_file
@@ -1133,7 +1227,8 @@ def reducao(dirname):
         with open(pasta / 'data.json', encoding='utf-8') as fh:
             datadir = json.load(fh)
         table = pd.read_excel(pasta / 'data.xlsx')
-        pedido_gaia = request.args.get('catalogo') == 'gaia'
+        opcoes = request.args if opcoes is None else opcoes
+        pedido_gaia = opcoes.get('catalogo') == 'gaia'
         if pedido_gaia:
             from comparacao_gaia import comparar, quadros_comparacao
             comparacao = comparar(table, datadir)
@@ -1202,14 +1297,8 @@ def reducao(dirname):
                         pass
             por_exposicao[numero] = jd
         if pedido_gaia:
-            from io import BytesIO
-            livro = BytesIO()
-            with pd.ExcelWriter(livro, engine='openpyxl') as writer:
-                for nome, quadro in quadros_comparacao(*comparacao, datadir, por_exposicao).items():
-                    quadro.to_excel(writer, sheet_name=nome, index=False)
-            livro.seek(0)
-            return send_file(livro, as_attachment=True, download_name='comparacao_2mass_gaia.xlsx',
-                mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+            quadros=quadros_comparacao(*comparacao,datadir,por_exposicao)
+            return _fotometria_completa(pasta,datadir,table,quadros,comparacao[0],opcoes,painel,dirname)
         res = resultado['Resumo']
         catalogos = resultado['Catalogo'].set_index('exposicao')
         registros = []
@@ -1229,10 +1318,8 @@ def reducao(dirname):
             if linha['JD (UTC)'] is None:
                 linha['Alerta'] = (linha['Alerta']+'; ' if linha['Alerta'] else '')+'JD ausente no cabeçalho FITS.'
             registros.append(linha)
-        saida = pasta / 'reducao_reformulada.xlsx'
-        with pd.ExcelWriter(saida, engine='openpyxl') as writer:
-            pd.DataFrame(registros).to_excel(writer, sheet_name='Resultados', index=False)
-        return send_file(saida, as_attachment=True, download_name='reducao_reformulada.xlsx')
+        return _fotometria_completa(pasta,datadir,table,{'Resultados':pd.DataFrame(registros)},
+            {'Automático':resultado},opcoes,painel,dirname)
     except (ValueError, KeyError, FileNotFoundError, IndexError) as exc:
         return f'Não foi possível reduzir os dados: {str(exc)}', 400
 
@@ -1340,12 +1427,15 @@ def investigar_campo(dirname):
     try:
         with open(pasta/'data.json', encoding='utf-8') as fh:
             datadir=json.load(fh)
+        if request.method=='GET' and request.args.get('baixar'):
+            nome=request.args['baixar']
+            if nome not in ('reducao_reformulada.xlsx','comparacao_2mass_gaia.xlsx','aavso.txt'):
+                return 'Arquivo inválido.',400
+            if not (pasta/nome).is_file():
+                return 'Relatório ainda não gerado nesta sessão.',404
+            return send_file(pasta/nome,as_attachment=True,download_name=nome)
         if request.method=='POST':
-            from investigar_campo import investigar
-            z=investigar(pasta,datadir,wcs_path,float(session.get('r',datadir.get('r',8))),
-                        request.form.get('codigo',''),request.form.get('convencao',''))
-            return send_file(z,as_attachment=True,download_name='investigacao_campo.xlsx',
-                             mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+            return reducao(dirname,opcoes=request.form,painel=True)
         from metadados_fits import sugerir
         headers=[]
         for b in BANDAS:
