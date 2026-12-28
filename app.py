@@ -307,14 +307,10 @@ def plotfits(dirname):
                                            catalogo=catalogo_fotometrico), code='''
     salvar_e_reduzir(source,base,dirname,catalogo.value);
     '''))
-    investigar_btn = Button(label='Investigar campo', button_type='primary')
-    investigar_btn.js_on_click(CustomJS(args=dict(source=source,base=request.url_root,dirname=dirname,catalogo=catalogo_fotometrico),code="""
-    salvar_e_investigar(source,base,dirname,catalogo.value);
-    """))
     print("URL: ", f"{request.url_root}reducao/{dirname}")
     div, script = components(row(column(contrast,spinner,radio_title,radio_group, reset,copiar,auto,salvar, width=300),\
         column(graficos, tabela, sizing_mode='scale_width'),\
-        column(text1,text2,seletor,text3,send_astrometry,movimento,text4,catalogo_fotometrico, reduzir, investigar_btn, width=200)))
+        column(text1,text2,seletor,text3,send_astrometry,movimento,text4,catalogo_fotometrico, reduzir, width=200)))
 
     return render_template('plot.html', the_div=div, the_script=script,filename=dirdata['name'],bokeh=ver,dirname=dirname)
 
@@ -1181,7 +1177,7 @@ def _fotometria_completa(pasta,datadir,table,quadros,resultados,opcoes,painel,di
         livro,medidas,linhas,avisos,variaveis,mov,consultas=investigar(
             pasta,datadir,wcs_path,float(session.get('r',datadir.get('r',8))),codigo,convencao,
             fotometria=dict(tabela=table,resultados=resultados,quadros_objeto=quadros,
-                principal=principal,obs_code=code,mode=modo,ganho=ganho,
+                principal=principal,obs_code=code,mode=modo,ganho=ganho,somente_variaveis=not painel,
                 centroide_fwhm=session.get('centroide_fwhm',{})))
     except Exception as exc:
         # Uma falha na investigação jamais impede a entrega da redução original.
@@ -1195,14 +1191,28 @@ def _fotometria_completa(pasta,datadir,table,quadros,resultados,opcoes,painel,di
                                 'AAVSO':pd.DataFrame(columns=AAVSO_COLUMNS)}.items():
                 frame.to_excel(wr,sheet_name=sheet,index=False)
         livro.seek(0)
+    if not painel:
+        # Empacota as saídas dos redutores já existentes. Não altera FITS/WCS,
+        # seleção, coeficientes, centroides ou rotina de validação MPC.
+        from resultados_integrados import montar
+        meta=sugerir(list(headers.values()))
+        for k in ('codigo','designacao','tipo_id','observador','medidor','design','abertura','detector','convencao'):
+            if opcoes.get(k): meta[k]=opcoes[k]
+        # Conflitos de instrumento ou metadados ausentes não são inventados.
+        try:
+            dados_astro=astrometria_mpc(dirname,opcoes=meta,como_buffer=True)
+        except Exception as exc:
+            app.logger.exception('Astrometria indisponível no relatório integrado')
+            dados_astro=(str(exc),400)
+        final=montar(datadir,resultados,principal,medidas,avisos,consultas,meta,dados_astro)
+        return send_file(final,as_attachment=True,download_name='resultados.xlsx',
+            mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
     def gravar(nome,conteudo):
         with NamedTemporaryFile(dir=pasta,delete=False) as f:
             tmp=f.name
             f.write(conteudo)
         os.replace(tmp,pasta/nome)
     gravar(nome,livro.getvalue())
-    if not painel:
-        return send_file(pasta/nome,as_attachment=True,download_name=nome)
     arquivo=formato_aavso(linhas,code) if modo=='bvr' else None
     if arquivo is not None: gravar('aavso.txt',arquivo)
     elif (pasta/'aavso.txt').exists(): (pasta/'aavso.txt').unlink()
@@ -1325,7 +1335,7 @@ def reducao(dirname, opcoes=None, painel=False):
 
 
 @app.route('/astrometria_mpc/<dirname>', methods=['GET','POST'])
-def astrometria_mpc(dirname):
+def astrometria_mpc(dirname,opcoes=None,como_buffer=False):
     """Saída independente. Não modifica FITS, WCS ou a redução fotométrica."""
     from pathlib import Path
     from flask import send_file
@@ -1357,7 +1367,7 @@ def astrometria_mpc(dirname):
         if not headers:
             raise ValueError('Nenhum FITS encontrado.')
         h=headers[0]
-        if request.method=='POST':
+        if request.method=='POST' or como_buffer:
             from astrometria_mpc import exportar
             # A WCS da sessão não é modificada. Reutiliza uma solução
             # independente já disponível ou chama apenas o resolvedor rápido
@@ -1400,8 +1410,9 @@ def astrometria_mpc(dirname):
                         except OSError: pass
                 return WCS(solution).celestial
             z=exportar(pasta,datadir,tabela,wcs_path,float(session.get('r',datadir.get('r',8))),
-                       request.form,fwhm_map=session.get('centroide_fwhm', {}),
+                       request.form if opcoes is None else opcoes,fwhm_map=session.get('centroide_fwhm', {}),
                        resolver_independente=resolver_independente)
+            if como_buffer: return z
             return send_file(z,as_attachment=True,download_name='astrometria_mpc.zip',mimetype='application/zip')
         from metadados_fits import sugerir
         meta = sugerir(headers)

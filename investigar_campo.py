@@ -288,6 +288,7 @@ def investigar(pasta, datadir, wcs_path, raio, codigo='', convencao='', consulta
     obs = codigo or '500'
     if convencao not in ('','inicio','meio','fim'):
         raise ValueError('Convenção temporal inválida.')
+    somente_variaveis=bool(fotometria and fotometria.get('somente_variaveis'))
     consulta_catalogo = consulta_catalogo or _catalogo
     skybot = skybot or consultar_skybot
     files = [(b.removeprefix('fits'),f) for b in ('fitsB','fitsV','fitsR') for f in datadir.get(b,[])]
@@ -375,9 +376,10 @@ def investigar(pasta, datadir, wcs_path, raio, codigo='', convencao='', consulta
                     imagens_fotometria[filename] = dict(w=w,det=det,utc=utc,hdr=hdr,origem=origem)
                 if err:
                     status.append(dict(servico='Detecção',imagem=filename,status='Indisponível',detalhe=err))
-                jobs.append((filename,pool.submit(consultar_movel,filtro,filename,w,shape,cc,rr,tt,utc,det,err,origem)))
+                if not somente_variaveis:
+                    jobs.append((filename,pool.submit(consultar_movel,filtro,filename,w,shape,cc,rr,tt,utc,det,err,origem)))
             except Exception as exc:
-                status.append(dict(servico='SkyBoT',imagem=filename,status='Não consultado',detalhe=str(exc)))
+                status.append(dict(servico='Detecção' if somente_variaveis else 'SkyBoT',imagem=filename,status='Não consultado',detalhe=str(exc)))
         for label,f in fs:
             try:
                 cat,servidor = f.result()
@@ -415,7 +417,7 @@ def investigar(pasta, datadir, wcs_path, raio, codigo='', convencao='', consulta
             tabela = fotometria.get('tabela')
             if tabela is None or tabela.empty:
                 raise ValueError('Salve/selecione as estrelas e o céu na página principal para medir as variáveis.')
-            candidatos,candidatos_rows,avisos_candidatos = _candidatos(catalogos_campo.get('Gaia DR3'),catalogos_campo.get('AAVSO VSX'),tabela,imagens_fotometria,refdados,mov,status,raio)
+            candidatos,candidatos_rows,avisos_candidatos = ([],[],[]) if somente_variaveis else _candidatos(catalogos_campo.get('Gaia DR3'),catalogos_campo.get('AAVSO VSX'),tabela,imagens_fotometria,refdados,mov,status,raio)
             medidas, linhas, alertas_foto = medir_variaveis(
                 pasta,datadir,tabela,var,refdados,imagens_fotometria,raio,
                 obs_code=fotometria.get('obs_code',''),mode=fotometria.get('mode','rgb'),
@@ -431,6 +433,8 @@ def investigar(pasta, datadir, wcs_path, raio, codigo='', convencao='', consulta
             ('Incerteza','DP das estimativas por referência e erro estimado de fluxo e calibração. Sem ganho, não inclui Poisson da fonte; incerteza parcial informada.'),
             ('Candidatos','Detecções sem contraparte Gaia/VSX/SkyBoT, sujeitas a artefatos, incompletude e erros de posição. Não constitui busca validada de movimentos desconhecidos ou transientes; requer imagens de outras épocas.'),
             ('AAVSO','Rascunho para associações VSX; conferir filtros BVR; sem check independente. TXT somente com filtros confirmados e código AAVSO. Revisar antes de enviar; nenhuma submissão automática.')])
+    if somente_variaveis:
+        return None, medidas, linhas, alertas_foto, var, mov, status
     out=BytesIO()
     with pd.ExcelWriter(out,engine='openpyxl') as writer:
         quadros_objeto=dict(fotometria.get('quadros_objeto',{})) if fotometria is not None else {}

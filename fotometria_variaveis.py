@@ -18,7 +18,7 @@ COLUMNS = ['estrela','classe','catalogo','calibracao','grupo','imagem','filtro',
            'fluxo_liquido_ADU','SNR','ganho_e_ADU','magnitude','incerteza_mag',
            'sigma_ceu_e_calibracao','dp_calibracao','sigma_coeficientes',
            'n_referencias','m_inst','mag_sem_cor',
-           'airmass','status','alertas']
+           'airmass','status','alertas','B-V','DP(B-V)','V-R','DP(V-R)']
 AAVSO_COLUMNS = ['NAME','DATE','MAG','MERR','FILT','TRANS','MTYPE','CNAME','CMAG',
                  'KNAME','KMAG','AMASS','GROUP','CHART','NOTES']
 
@@ -303,6 +303,15 @@ def medir_variaveis(pasta,datadir,table,var,refdados,images,r,obs_code='',mode='
                 err={b:v['err_inst'] for b,v in measured.items()}
                 for label,(std,m,T,e,catalogo) in models.items():
                     mags=_mags(std,m,T,e,inst,err,'bvr') if len(inst)==len(bands) else {}
+                    cores={}
+                    if mags:
+                        estimativas=_model(std,m,inst,T,'bvr')
+                        for a,c in (('fitsB','fitsV'),('fitsV','fitsR')):
+                            if a in estimativas and c in estimativas:
+                                diferenca=estimativas[a]-estimativas[c]
+                                k=a[-1]+'-'+c[-1]
+                                cores[k]=float(np.median(diferenca))
+                                cores['DP('+k+')']=float(np.std(diferenca,ddof=1))
                     for b,f in bands.items():
                         z=images.get(f,{}); v=measured.get(b,{})
                         hdr=z.get('hdr',{})
@@ -344,6 +353,7 @@ def medir_variaveis(pasta,datadir,table,var,refdados,images,r,obs_code='',mode='
                                     'NO','STD','ENSEMBLE','na','na','na',
                                     f'{airmass:.3f}' if airmass is not None and airmass>=1 else 'na',
                                     str(i+1),catalogo,'Rascunho: mesmos coeficientes do objeto; erro estimado; sem check independente. '+('Filtros BVR confirmados pelo usuário.' if mode=='bvr' else 'Confirmar sistema dos filtros BVR.')+' Revisar antes de enviar.'])
+                        if b=='fitsV': row.update(cores)
                         row['alertas']='; '.join(x for x in msg if x)
                         output.append(row)
         finally:
