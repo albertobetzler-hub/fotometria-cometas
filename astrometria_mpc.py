@@ -1,9 +1,8 @@
 """Exportação astrométrica independente da fotometria.
 
 Usa a WCS resolvida da sessão e reajusta os centroides por imagem.
-Exporta a posição diretamente da WCS, sem translação Gaia. O Gaia DR3
-valida a solução na época da observação; o deslocamento mediano e a
-posição transladada são exclusivamente diagnósticos.
+Seleciona WCS original, registrada relativamente por estrelas comuns ou
+solução independente. Gaia DR3 valida, sem aplicar translação celeste.
 """
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
@@ -18,6 +17,7 @@ from scipy.spatial import cKDTree, ConvexHull, QhullError
 from centroides_gaussianos import ajustar_gaussiana
 from centroides_janela import experimental, medir
 from metadados_fits import ganho_eletronico
+from registro_astrometrico import propor, WCSRegistrada, MIN_TESTE
 
 LOG = logging.getLogger('gunicorn.error')
 ARCSEC = 180.0 / np.pi * 3600.0
@@ -116,7 +116,7 @@ def consultar_gaia_astrometrico(ra,dec,raio):
     raise ValueError('Consulta astrométrica Gaia indisponível: '+' | '.join(erros))
 
 
-def _associar(pred, cat, dt):
+def _associar(pred, cat, dt, indices=False):
     # At observation epoch. Missing proper motion records can mark an
     # ambiguous association but are never selected for the fit.
     cm = np.isfinite(cat.pmRA.to_numpy(float)) & np.isfinite(cat.pmDE.to_numpy(float))
@@ -133,10 +133,10 @@ def _associar(pred, cat, dt):
     if len(pairs)<MIN_REFS:
         raise ValueError(f'Apenas {len(pairs)} referências Gaia inequívocas (mínimo {MIN_REFS}).')
     i,j=np.asarray(pairs,int).T
-    return pred[i], propagated[j]
+    return (pred[i], propagated[j], i) if indices else (pred[i], propagated[j])
 
 
-def _ajuste(pred, ref, obj):
+def _ajuste(pred, ref, obj, return_mask=False):
     # Resíduos Gaia - WCS no plano tangente do objeto. Preserva a seleção
     # robusta das referências; a translação mediana é apenas diagnóstica.
     a=_project(pred[:,0],pred[:,1],*obj)
@@ -170,7 +170,7 @@ def _ajuste(pred, ref, obj):
     rms=np.sqrt(np.mean(d**2,axis=0))
     rms_loo=np.sqrt(np.mean(loo**2,axis=0))
     coord=_unproject(delta,*obj)
-    return dict(ra=float(obj[0]),dec=float(obj[1]),n=len(d),
+    result = dict(ra=float(obj[0]),dec=float(obj[1]),n=len(d),
                 dx=float(delta[0]),dy=float(delta[1]),rms_ra=float(rms[0]),
                 rms_dec=float(rms[1]),rms_fit=float(np.hypot(*rms)),
                 ra_gaia_diagnostico=float(coord[0]),
@@ -178,6 +178,7 @@ def _ajuste(pred, ref, obj):
                 rms_ra_gaia_loo=float(rms_loo[0]),
                 rms_dec_gaia_loo=float(rms_loo[1]),
                 rms_fit_gaia_loo=float(np.hypot(*rms_loo)))
+    return (result, mask) if return_mask else result
 
 
 def _date(value):
@@ -344,7 +345,8 @@ def _psv(meta,rows):
            '# software','! astrometry Fotometria de Cometas',
            'permID|provID|trkSub|mode|stn|obsTime|ra|dec|rmsRA|rmsDec|rmsFit|astCat']
     for r in rows:
-        # Invariante de segurança: a saída MPC nunca aplica translação.
+        # Invariante: exporta apenas a WCS efetivamente escolhida e validada;
+        # nunca aplica uma translação celeste Gaia.
         if r['ra'] != r['ra_wcs'] or r['dec'] != r['dec_wcs']:
             raise ValueError('Inconsistência: coordenadas ADES diferentes da WCS.')
         ids=[meta['desig'] if meta['tipo']==k else '' for k in ('permID','provID','trkSub')]
@@ -356,7 +358,143 @@ def _psv(meta,rows):
     return '\n'.join(lines)+'\n'
 
 
-def exportar(pasta, datadir, tabela, wcs_path, raio, form, consulta=None, fwhm_map=None):
+def _medir_referencias(img, tab, raio, fwhm):
+    height,width=img.shape
+    ref=tab[tab.tipo=='src'][['x','y']].apply(pd.to_numeric,errors='coerce')
+    ref=ref[np.isfinite(ref).all(axis=1)&ref.x.between(0,width-1)&ref.y.between(0,height-1)].drop_duplicates()
+    ref_xy=ref.to_numpy(float).copy()
+    if len(ref_xy)<MIN_REFS:
+        raise ValueError('Poucas referências medidas nesta imagem.')
+    confiavel=np.zeros(len(ref_xy),bool)
+    n_gauss=0; n_janela=0
+    for i,(x,y) in enumerate(ref_xy):
+        jref,_=medir(img,x,y,raio,fwhm) if experimental() else (None,'')
+        if jref is not None:
+            ref_xy[i]=jref['x'],jref['y']; n_janela+=1; confiavel[i]=True
+            continue
+        gref=ajustar_gaussiana(img,x,y,raio)
+        if gref is not None:
+            ref_xy[i]=gref['x'],gref['y']; n_gauss+=1; confiavel[i]=True
+    return ref_xy,confiavel,dict(n_centroides_gaussianos=n_gauss,
+        n_centroides_janela=n_janela,n_centroides_contingencia=len(ref_xy)-n_gauss-n_janela)
+
+
+def _avaliar_wcs(w, ref_xy, xy, catalogo, t):
+    obj=_world(w,xy[None,:])[0]
+    pred=_world(w,ref_xy)
+    a,b,ids=_associar(pred,catalogo,t,indices=True)
+    fit,mask=_ajuste(a,b,obj,return_mask=True)
+    return dict(w=w,fit=fit,obj=obj,ids=ids[mask],ref=b[mask],pred=a[mask])
+
+
+def _rms_comum(candidato, w_original, ref_xy, indices=None):
+    # Comparar no MESMO conjunto de estrelas Gaia do candidato, evitando
+    # premiar uma solução só porque ela perdeu associações de alto resíduo.
+    ids=candidato['ids']
+    mask=np.ones(len(ids),bool) if indices is None else np.isin(ids,indices)
+    if mask.sum() < MIN_TESTE:
+        return None
+    ids=ids[mask]
+    obj=candidato['obj']
+    ref=candidato['ref'][mask]
+    a=candidato['pred'][mask]
+    orig=_world(w_original,ref_xy[ids])
+    b=_project(ref[:,0],ref[:,1],*obj)
+    def rms(sky):
+        d=b-_project(sky[:,0],sky[:,1],*obj)
+        return float(np.sqrt(np.mean(np.sum(d*d,axis=1))))
+    return rms(orig),rms(a),int(mask.sum())
+
+
+def _selecionar_wcs(w, ref_xy, confiavel, xy, catalogo, t, referencia, is_ref,
+                    resolver, row):
+    """Nenhuma decisão depende da efeméride ou da posição prevista do alvo."""
+    raw=None; motivos=[]
+    row['metodo_wcs']='WCS original'
+    row['motivo_escolha_wcs']=''
+    try:
+        raw=_avaliar_wcs(w,ref_xy,xy,catalogo,t)
+        row.update(rms_fit_original=raw['fit']['rms_fit'],n_gaia_original=raw['fit']['n'])
+    except (ValueError,TypeError,KeyError,OverflowError,np.linalg.LinAlgError) as exc:
+        motivos.append('WCS original: '+str(exc))
+    raw_ok=raw is not None and raw['fit']['rms_fit']<=1.
+    escolhido=raw
+    registro_ok=False; geometria=False
+    if not is_ref and referencia is not None:
+        reg=propor(referencia,ref_xy,confiavel,xy)
+        geometria=reg.get('geometria',False)
+        if 'delta' in reg:
+            row.update(registro_dx_px=float(reg['delta'][0]),registro_dy_px=float(reg['delta'][1]),
+                       registro_n_treino=reg['n_treino'],registro_n_teste=reg['n_teste'])
+        for src,dest in [('rms_px','registro_rms_teste_px'),('rms_afim_px','registro_rms_afim_px'),
+                         ('tendencia_afim_px','registro_tendencia_afim_px')]:
+            if src in reg: row[dest]=reg[src]
+        if reg['motivo']:
+            motivos.append(reg['motivo'])
+        else:
+            try:
+                wa=WCSRegistrada(w,reg['delta'])
+                aligned=_avaliar_wcs(wa,ref_xy,xy,catalogo,t)
+                row.update(rms_fit_registrada=aligned['fit']['rms_fit'],
+                           n_gaia_registrada=aligned['fit']['n'])
+                common=_rms_comum(aligned,w,ref_xy,reg['indices_teste'])
+                if common is not None:
+                    old,new,n=common
+                    row.update(rms_teste_original=old,rms_teste_registrada=new,n_gaia_teste=n)
+                    # 0,05" e 10% evitam alternar por diferenças triviais.
+                    # Se a original falha, basta uma melhora real no teste,
+                    # além de RMS total <= 1".
+                    margem=max(.05,.1*old) if raw_ok else 0.
+                    if (aligned['fit']['rms_fit']<=1. and new<=1. and old-new>margem
+                        and (not raw_ok or aligned['fit']['rms_fit']<raw['fit']['rms_fit'])):
+                        escolhido=aligned
+                        registro_ok=True
+                        row['metodo_wcs']='WCS registrada'
+                        motivos.append('Registro relativo melhorou as estrelas Gaia reservadas.')
+                    else:
+                        motivos.append('Registro não demonstrou melhora suficiente na validação.')
+                else:
+                    motivos.append('Poucas referências Gaia reservadas para validar o registro.')
+            except (ValueError,TypeError,KeyError,OverflowError,np.linalg.LinAlgError) as exc:
+                motivos.append('WCS registrada: '+str(exc))
+    elif not is_ref:
+        motivos.append('Referência de registro indisponível.')
+
+    # Resolver somente quando a solução barata não passa na qualidade,
+    # ou há evidência de geometria não translacional. Sem alterar sessão.
+    if not registro_ok and (not raw_ok or geometria) and resolver is not None:
+        try:
+            wi=resolver()
+            if wi is None or not wi.has_celestial:
+                raise ValueError('Resolvedor independente não obteve WCS válida.')
+            independente=_avaliar_wcs(wi,ref_xy,xy,catalogo,t)
+            row.update(rms_fit_independente=independente['fit']['rms_fit'],
+                       n_gaia_independente=independente['fit']['n'])
+            common=_rms_comum(independente,w,ref_xy)
+            if common is not None:
+                old,new,n=common
+                row.update(rms_comum_original=old,rms_comum_independente=new,n_gaia_comum=n)
+                if (independente['fit']['rms_fit']<=1. and
+                    (not raw_ok or (old-new>max(.05,.1*old)
+                                    and independente['fit']['rms_fit']<raw['fit']['rms_fit']))):
+                    escolhido=independente
+                    row['metodo_wcs']='WCS independente'
+                    motivos.append('Solução independente validada pelas referências Gaia.')
+                else:
+                    motivos.append('Solução independente não demonstrou melhora suficiente.')
+        except Exception as exc:
+            LOG.warning('MPC: solução independente indisponível: %s',exc)
+            motivos.append('Solução independente indisponível: '+str(exc))
+    if escolhido is None:
+        row['motivo_escolha_wcs']='; '.join(motivos)
+        raise ValueError(row['motivo_escolha_wcs'] or 'Nenhuma solução astrométrica validável.')
+    if row['metodo_wcs']=='WCS original' and raw_ok:
+        motivos.append('WCS original preservada.')
+    row['motivo_escolha_wcs']='; '.join(motivos)
+    return escolhido
+
+
+def exportar(pasta, datadir, tabela, wcs_path, raio, form, consulta=None, fwhm_map=None, resolver_independente=None):
     from astropy.io import fits
     from astropy.wcs import WCS
     meta=metadados(form)
@@ -377,6 +515,22 @@ def exportar(pasta, datadir, tabela, wcs_path, raio, form, consulta=None, fwhm_m
         LOG.warning('MPC: consulta Gaia indisponível: %s',exc)
         erro_catalogo=str(exc)
     rows=[]; aceitas=[]; instrumentos=set()
+    nome_ref=os.path.basename(wcs_path).removesuffix('.solved-wcs')
+    chave_ref=next((f'{b}:{nome_ref}' for b in ('fitsB','fitsV','fitsR')
+                    if nome_ref in datadir.get(b,[])),None)
+    referencias=None; cache_ref=None
+    if catalogo is not None and chave_ref and nome_ref==os.path.basename(nome_ref):
+        try:
+            img_ref=fits.getdata(pasta/nome_ref)
+            if img_ref.shape!=(height,width):
+                raise ValueError('Dimensões da referência incompatíveis.')
+            cache_ref=_medir_referencias(img_ref,tabela[tabela.banda.astype(str)==chave_ref],
+                                        raio,float((fwhm_map or {}).get(chave_ref,3.)))
+            referencias=cache_ref[0][cache_ref[1]]
+        except (ValueError,TypeError,KeyError,OSError,OverflowError,np.linalg.LinAlgError) as exc:
+            LOG.warning('MPC: registro relativo indisponível: %s',exc)
+        finally:
+            if 'img_ref' in locals(): del img_ref
     for banda in ('fitsB','fitsV','fitsR'):
         for filename in datadir.get(banda,[]):
             key=f'{banda}:{filename}'
@@ -400,15 +554,14 @@ def exportar(pasta, datadir, tabela, wcs_path, raio, form, consulta=None, fwhm_m
                 janela, motivo = medir(img,*xy,raio,fwhm) if experimental() else (None,'modo legado')
                 gauss_obj=None
                 row.update(fwhm_janela_px=fwhm, motivo_rejeicao_janela=motivo)
+                diagnosticos={}
                 for fator in (.75,1.,1.5):
                     teste,_=medir(img,*xy,raio,fwhm,fator) if experimental() else (None,'')
                     if teste is not None:
-                        pos=_world(w,np.array([[teste['x'],teste['y']]]))[0]
-                        row.update({f'ra_janela_{fator}':pos[0],f'dec_janela_{fator}':pos[1]})
+                        diagnosticos[f'janela_{fator}']=[teste['x'],teste['y']]
                 legado=ajustar_gaussiana(img,*xy,raio)
                 pos_legado=[legado['x'],legado['y']] if legado is not None else xy
-                pos=_world(w,np.array([pos_legado]))[0]
-                row.update(ra_gauss_ou_posicao=pos[0],dec_gauss_ou_posicao=pos[1])
+                diagnosticos['gauss_ou_posicao']=pos_legado
                 if janela is not None:
                     xy=np.array([janela['x'],janela['y']])
                     row.update(metodo_centroide='Janela gaussiana',iteracoes_janela=janela['iterations'])
@@ -419,38 +572,36 @@ def exportar(pasta, datadir, tabela, wcs_path, raio, form, consulta=None, fwhm_m
                 else:
                     row['metodo_centroide']='Posição já medida (contingência)'
                 obj=_world(w,xy[None,:])[0]
-                row.update(x=xy[0], y=xy[1], ra_wcs=obj[0], dec_wcs=obj[1])
+                row.update(x=xy[0], y=xy[1], ra_wcs=obj[0], dec_wcs=obj[1],
+                           ra_wcs_original=obj[0],dec_wcs_original=obj[1],
+                           imagem_wcs_referencia=nome_ref,metodo_wcs='WCS original')
+                # Preservar diagnósticos mesmo quando o Gaia não está disponível.
+                for label,p in diagnosticos.items():
+                    pos=_world(w,np.array([p]))[0]
+                    row.update({f'ra_{label}':pos[0],f'dec_{label}':pos[1]})
                 t,origem=instante_central(h,form.get('convencao',''))
                 row.update(obsTime=t.isoformat(timespec='milliseconds').replace('+00:00','Z'),
                            tempo_origem=origem)
                 if catalogo is None: raise ValueError('Gaia indisponível: '+erro_catalogo)
-                ref=tab[tab.tipo=='src'][['x','y']].apply(pd.to_numeric,errors='coerce')
-                ref=ref[np.isfinite(ref).all(axis=1)&ref.x.between(0,width-1)&ref.y.between(0,height-1)].drop_duplicates()
-                if len(ref)<MIN_REFS: raise ValueError('Poucas referências medidas nesta imagem.')
-                ref_xy=ref.to_numpy(float).copy()
-                n_gauss=0; n_janela=0
-                for i,(x,y) in enumerate(ref_xy):
-                    jref,_=medir(img,x,y,raio,fwhm) if experimental() else (None,'')
-                    if jref is not None:
-                        ref_xy[i]=jref['x'],jref['y']; n_janela+=1; continue
-                    gref=ajustar_gaussiana(img,x,y,raio)
-                    if gref is not None:
-                        ref_xy[i]=gref['x'],gref['y']
-                        n_gauss+=1
-                row.update(n_centroides_gaussianos=n_gauss,
-                           n_centroides_janela=n_janela, n_centroides_contingencia=len(ref_xy)-n_gauss-n_janela)
-                pred=_world(w,ref_xy)
-                a,b=_associar(pred,catalogo,t)
-                fit=_ajuste(a,b,obj)
+                ref_xy,confiavel,contagens=(cache_ref if key==chave_ref and cache_ref is not None
+                                            else _medir_referencias(img,tab,raio,fwhm))
+                row.update(contagens)
+                escolhido=_selecionar_wcs(w,ref_xy,confiavel,xy,catalogo,t,
+                    referencias,key==chave_ref,
+                    (lambda: resolver_independente(pasta/filename)) if resolver_independente else None,
+                    row)
+                w_sel=escolhido['w']; obj=escolhido['obj']; fit=escolhido['fit']
+                row.update(ra_wcs=float(obj[0]),dec_wcs=float(obj[1]))
                 row.update(fit)
-                # This is a conservative quality guard for an export, not
-                # a modification of the programme's photometric selection.
+                for label,p in diagnosticos.items():
+                    pos=_world(w_sel,np.array([p]))[0]
+                    row.update({f'ra_{label}':pos[0],f'dec_{label}':pos[1]})
                 if fit['rms_fit']>1.0:
-                    raise ValueError('RMS da WCS sem translação Gaia superior a 1 arcsec.')
+                    raise ValueError('Nenhuma solução WCS demonstrou RMS de validação <= 1 arcsec.')
                 gain=ganho_eletronico(h)
                 row['ganho_e_adu']=gain
                 try:
-                    sigma=_centroid_error(np.asarray(img,float),*xy,raio,gain,w,obj,gauss=gauss_obj, janela=janela)
+                    sigma=_centroid_error(np.asarray(img,float),*xy,raio,gain,w_sel,obj,gauss=gauss_obj, janela=janela)
                     row.update(sigma_optocentro_ra=float(sigma[0]),sigma_optocentro_dec=float(sigma[1]))
                     if gain is not None:
                         row.update(rmsRA=float(np.hypot(fit['rms_ra'],sigma[0])),
@@ -479,14 +630,15 @@ def exportar(pasta, datadir, tabela, wcs_path, raio, form, consulta=None, fwhm_m
             f'Imagens medidas: {len(rows)}\nValidadas: {len(aceitas)}\nLinhas ADES: {len(emitidas)}\n{aviso}\n'
             'Revise as coordenadas, identificação, horários, código MPC e imagens antes de enviar. '
             'Nenhum dado foi submetido ao MPC.\n'
-            'As coordenadas exportadas (ra/dec) são diretamente as da WCS (ra_wcs/dec_wcs), sem translação Gaia. '
+            'As coordenadas exportadas (ra/dec) são as da WCS escolhida (ra_wcs/dec_wcs). A WCS original também consta no CSV. Sem translação celeste Gaia. '
+            'metodo_wcs e motivo_escolha_wcs registram a escolha automática; registro relativo pelas estrelas do campo, com teste Gaia reservado e solução independente somente quando necessário. '
             'Centroide: janela gaussiana experimental, ajuste gaussiano ou posição já medida como contingência. '
             'O método do objeto e as contagens de ajustes das referências estão no CSV. '
             'Gaia DR3 propagado por movimento próprio para validação. dx/dy e ra_gaia_diagnostico/dec_gaia_diagnostico são diagnósticos, não aplicados à exportação. '
             'rms_ra, rms_dec e rms_fit: RMS Gaia-WCS sem translação nas referências retidas (arcsec, RA no plano tangente). rms_fit_gaia_loo e componentes: diagnóstico leave-one-out com translação. '
             'Não inclui sistemáticos de fotocentro cometário, paralaxe estelar, refração diferencial ou timing. '
             'As incertezas aleatórias estimadas do optocentro são aproximadas. '
-            'Não são medidas independentes para imagens com WCS comum.\n'
+            'Medidas com WCS original ou registrada compartilham a solução de placa de referência.\n'
         ).encode('utf-8'))
     out.seek(0)
     return out

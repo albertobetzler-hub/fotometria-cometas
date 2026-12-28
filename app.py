@@ -1272,7 +1272,49 @@ def astrometria_mpc(dirname):
         h=headers[0]
         if request.method=='POST':
             from astrometria_mpc import exportar
-            z=exportar(pasta,datadir,tabela,wcs_path,float(session.get('r',datadir.get('r',8))),request.form, fwhm_map=session.get('centroide_fwhm', {}))
+            # A WCS da sessão não é modificada. Reutiliza uma solução
+            # independente já disponível ou chama apenas o resolvedor rápido
+            # se a validação demonstrar necessidade. Sem polling Seiza na
+            # requisição de exportação, que tem tempo limitado no Render.
+            import time
+            inicio_exportacao=time.monotonic()
+            def resolver_independente(filepath):
+                original=fits.getheader(filepath)
+                width,height=original['NAXIS1'],original['NAXIS2']
+                cache=filepath.with_name(filepath.name+'.astrometria-independente-wcs')
+                previa=filepath.with_name(filepath.name+'.solved-wcs')
+                for path in (cache,previa):
+                    if path!=wcs_path and path.is_file():
+                        try:
+                            hdr=fits.getheader(path)
+                            if (hdr.get('SOLWID'),hdr.get('SOLHEI'))==(width,height) and _valid_wcs(hdr,width,height):
+                                return WCS(hdr).celestial
+                        except (OSError,ValueError,KeyError):
+                            pass
+                if time.monotonic()-inicio_exportacao>100:
+                    raise ValueError('Tempo reservado para solução independente esgotado.')
+                hdr=solve_skysolver(filepath)
+                if hdr is None or not _valid_wcs(hdr,width,height):
+                    return None
+                solution=WCS(hdr).to_header(relax=True)
+                solution['SOLWID']=width
+                solution['SOLHEI']=height
+                # O cache opcional é isolado do arquivo .solved-wcs principal.
+                try:
+                    import tempfile
+                    with tempfile.NamedTemporaryFile(dir=pasta,delete=False) as f:
+                        temp=f.name
+                        fits.PrimaryHDU(header=solution).writeto(f)
+                    os.replace(temp,cache)
+                except (OSError,ValueError) as exc:
+                    app.logger.warning('Cache astrométrico não gravado: %s',exc)
+                    if 'temp' in locals() and os.path.exists(temp):
+                        try: os.remove(temp)
+                        except OSError: pass
+                return WCS(solution).celestial
+            z=exportar(pasta,datadir,tabela,wcs_path,float(session.get('r',datadir.get('r',8))),
+                       request.form,fwhm_map=session.get('centroide_fwhm', {}),
+                       resolver_independente=resolver_independente)
             return send_file(z,as_attachment=True,download_name='astrometria_mpc.zip',mimetype='application/zip')
         from metadados_fits import sugerir
         meta = sugerir(headers)
