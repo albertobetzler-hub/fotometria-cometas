@@ -9,6 +9,7 @@
   </head>
   <body>
     <h2>Marque o objeto (obj) na imagem de referência, ajuste o raio e use a seleção automática de estrelas e céu. A seleção manual continua disponível.</h2>
+    <form action="{{ url_for('investigar_campo', dirname=dirname) }}" method="get" target="_blank"><button type="submit">Investigar campo</button></form>
     {{ the_div|safe }}
     <!-- Após um erro para a jquery-ui no console pedi pra uma IA construir essas linhas para inserir essa biblioteca -->
     <!-- Inclua o jQuery -->

@@ -1323,6 +1323,43 @@ def astrometria_mpc(dirname):
         return f'Não foi possível exportar a astrometria: {exc}',400,{'Content-Type':'text/plain; charset=utf-8'}
 
 
+@app.route('/investigar_campo/<dirname>', methods=['GET','POST'])
+def investigar_campo(dirname):
+    """Inventário independente de fontes conhecidas, sem alterar a sessão de redução."""
+    from pathlib import Path
+    from flask import send_file
+    pasta = Path(session.get('pathname','')).resolve()
+    raiz = Path(app.config['UPLOAD_FOLDER']).resolve()
+    if not session.get('pathname') or pasta.parent != raiz or pasta.name != dirname:
+        return 'Sessão inválida; reabra a análise.',403
+    if not session.get('wcs'):
+        return 'Obtenha primeiro a solução de placa pelo botão existente.',400
+    wcs_path = Path(session['wcs']).resolve()
+    if wcs_path.parent != pasta or not wcs_path.name.endswith('.solved-wcs') or not wcs_path.is_file():
+        return 'Solução WCS da sessão não encontrada; resolva a placa novamente.',400
+    try:
+        with open(pasta/'data.json', encoding='utf-8') as fh:
+            datadir=json.load(fh)
+        if request.method=='POST':
+            from investigar_campo import investigar
+            z=investigar(pasta,datadir,wcs_path,float(session.get('r',datadir.get('r',8))),
+                        request.form.get('codigo',''),request.form.get('convencao',''))
+            return send_file(z,as_attachment=True,download_name='investigacao_campo.xlsx',
+                             mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        from metadados_fits import sugerir
+        headers=[]
+        for b in BANDAS:
+            for f in datadir.get(b,[]):
+                if f!=os.path.basename(f):
+                    raise ValueError('Nome de FITS inválido.')
+                headers.append(fits.getheader(pasta/f))
+        if not headers:
+            raise ValueError('Nenhum FITS encontrado.')
+        return render_template('investigar_campo.html',dirname=dirname,**sugerir(headers))
+    except (ValueError, TypeError, KeyError, OSError, OverflowError) as exc:
+        return f'Não foi possível investigar o campo: {exc}',400,{'Content-Type':'text/plain; charset=utf-8'}
+
+
 def main():
     port = int(os.environ.get("PORT",5000))
     # app.run(host="0.0.0.0", port=port)

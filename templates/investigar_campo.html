@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Investigar campo</title>
+</head>
+<body style="font-family:system-ui,sans-serif;max-width:580px;margin:32px auto;padding:0 16px">
+  <h2>Investigar campo</h2>
+  <p>Variáveis conhecidas (Gaia e AAVSO/VSX) e asteroides/cometas conhecidos (SkyBoT). A fotometria e a astrometria existentes não são alteradas.</p>
+  <form method="post" onsubmit="this.querySelector('button').disabled=true;this.querySelector('button').textContent='Consultando...';setTimeout(()=>{this.querySelector('button').disabled=false;this.querySelector('button').textContent='Baixar relatório Excel'},15000)">
+    <p><label for="codigo">Código MPC do observatório (opcional)</label><br>
+      <input id="codigo" name="codigo" value="{{ codigo }}" maxlength="3" pattern="[A-Za-z0-9]{3}" autocomplete="off"></p>
+    <p>Se não informado, o SkyBoT calcula posições geocêntricas, que podem diferir das observadas. Confirme o código quando disponível.</p>
+    {% if precisa_convencao %}
+    <p><label for="convencao">DATE-OBS indica</label><br>
+      <select name="convencao" id="convencao" required>
+        <option value="">Escolha</option>
+        <option value="inicio">Início da exposição</option>
+        <option value="meio">Meio da exposição</option>
+        <option value="fim">Fim da exposição</option>
+      </select></p>
+    {% endif %}
+    <button type="submit">Baixar relatório Excel</button>
+  </form>
+  <p>As associações são candidatas posicionais, não confirmações de descobertas. Consulte a aba Consultas para verificar falhas de serviços.</p>
+</body>
+</html>
