@@ -342,6 +342,9 @@ def processar(table, datadir, catalogo="2MASS", referencias_fixas=None, excluir_
         if excluir_variaveis and 'gaia_variabilidade' in s_v:
             variaveis = s_v.gaia_variabilidade.eq('VARIABLE').fillna(False).to_numpy(dtype=bool)
             valid &= ~variaveis
+        if excluir_variaveis and 'variavel_catalogada' in s_v:
+            # Gaia DR3 e VSX, identificadas antes de qualquer ajuste.
+            valid &= ~s_v.variavel_catalogada.eq(True).fillna(False).to_numpy(dtype=bool)
         if referencias_fixas is not None:
             permitidas = referencias_fixas.get(i+1, set())
             valid &= np.array([(float(x),float(y)) in permitidas for x,y in zip(s_v.x,s_v.y)])

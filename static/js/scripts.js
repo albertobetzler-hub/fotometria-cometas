@@ -528,91 +528,45 @@ async function selecionar_automaticamente(source, ref, movimento) {
 }
 
 
-async function salvar_e_reduzir(source, base, dirname, catalogo) {
+let resultadosEmCurso=false;
+async function salvar_e_reduzir(source, base, dirname, catalogo, ganho='') {
+    if(resultadosEmCurso) return;
+    const valorGanho=String(ganho??'').trim().replace(',','.');
+    if(valorGanho && (!Number.isFinite(Number(valorGanho)) || Number(valorGanho)<=0)) {
+        window.alert('Informe um ganho positivo em e⁻/ADU ou deixe o campo vazio.');
+        return;
+    }
     const data=make_entry(source.data);
-    if(!data.x.length) {window.alert('Marque o objeto e selecione estrelas e céu.');return;}
+    if(!data.x.length || !data.tipo.includes('obj') || !data.tipo.includes('src') || !data.tipo.includes('sky')) {
+        window.alert('Marque o objeto e selecione estrelas e céu.');
+        return;
+    }
+    const status=document.getElementById('estado-resultados');
+    resultadosEmCurso=true;
+    status.textContent='Gerando fotometria e astrometria…';
     try {
-        const response=await fetch(`${window.origin}/resultado`,{
+        const saved=await fetch(`${window.origin}/resultado`,{
             method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},
             body:JSON.stringify(data)
         });
-        if(!response.ok) throw new Error('Falha ao salvar medições.');
-        await mostrar_resultados(base, dirname, catalogo);
-    } catch(err) {window.alert(err.message);} 
-}
-
-async function mostrar_resultados(base, dirname, catalogo) {
-    const painel=document.getElementById('resultados-integrados');
-    painel.hidden=false;
-    document.getElementById('baixar-fotometria').textContent='Baixar Excel completo (objeto e campo)';
-    document.getElementById('baixar-fotometria').href=base+'reducao/'+encodeURIComponent(dirname)+(catalogo==='gaia'?'?catalogo=gaia':'');
-    const astro=document.getElementById('painel-astro');
-    astro.textContent='Lendo metadados FITS…';
-    abrir_aba_resultado('foto');
-    painel.scrollIntoView({behavior:'smooth'});
-    try {
-        const r=await fetch(base+'astrometria_mpc/'+encodeURIComponent(dirname),{credentials:'include'});
-        const t=await r.text();
-        if(!r.ok) {astro.textContent=t;return;}
-        const doc=new DOMParser().parseFromString(t,'text/html');
-        const form=doc.querySelector('#form-astro');
-        if(!form) throw new Error('Formulário astrométrico indisponível.');
-        astro.replaceChildren(form);
-    } catch(e) {astro.textContent=e.message;}
-}
-function abrir_aba_resultado(aba) {
-    for(const k of ['foto','astro','campo']) {
-        document.getElementById('painel-'+k).hidden=k!==aba;
-        document.getElementById('aba-'+k).setAttribute('aria-selected',String(k===aba));
-    }
-}
-
-
-async function salvar_e_investigar(source,base,dirname,catalogo) {
-    const painel=document.getElementById('resultados-integrados');
-    painel.hidden=false;
-    abrir_aba_resultado('campo');
-    painel.scrollIntoView({behavior:'smooth'});
-    const div=document.getElementById('painel-campo');
-    div.textContent='Lendo metadados FITS…';
-    try {
-        const data=make_entry(source.data);
-        if(!data.x.length || !data.tipo.includes('src') || !data.tipo.includes('sky'))
-            throw new Error('Selecione primeiro as estrelas e o céu para medir as variáveis.');
-        const saved=await fetch(base+'resultado',{method:'POST',credentials:'include',
-            headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
-        if(!saved.ok) throw new Error('Não foi possível salvar as marcações.');
-        // Inicializar as abas de resultado existentes sem recalcular nem
-        // navegar; manter Campo / AAVSO selecionada.
-        void mostrar_resultados(base,dirname,catalogo);
-        abrir_aba_resultado('campo');
-        const r=await fetch(base+'investigar_campo/'+encodeURIComponent(dirname),{credentials:'include'});
-        const html=await r.text();
-        if(!r.ok) throw new Error(html);
-        const doc=new DOMParser().parseFromString(html,'text/html');
-        const form=doc.querySelector('#form-campo');
-        if(!form) throw new Error('Formulário de investigação indisponível.');
-        div.replaceChildren(form);
-        form.addEventListener('submit',async event=>{
-            event.preventDefault();
-            const botao=form.querySelector('button[type=submit]');
-            const status=form.querySelector('[role=status]');
-            botao.disabled=true;status.textContent='Consultando catálogos e medindo o campo…';
-            const old=div.querySelector('#resultado-campo');if(old)old.remove();
-            try {
-                const dados=new FormData(form);dados.set('catalogo',catalogo);
-                const res=await fetch(form.action,{method:'POST',body:dados,credentials:'include'});
-                const text=await res.text();
-                if(!res.ok)throw new Error(text);
-                const doc=new DOMParser().parseFromString(text,'text/html');
-                const result=doc.querySelector('#resultado-campo');
-                if(!result)throw new Error('Relatório não recebido.');
-                div.appendChild(result);
-                const arquivo=result.querySelector('a[href*="baixar="]');
-                if(arquivo) document.getElementById('baixar-fotometria').href=arquivo.href;
-                status.textContent='Concluído.';
-            } catch(err){status.textContent=err.message;}
-            finally{botao.disabled=false;}
-        });
-    } catch(err){div.textContent=err.message;}
+        if(!saved.ok) throw new Error('Falha ao salvar medições.');
+        const params=new URLSearchParams({catalogo});
+        if(valorGanho) params.set('ganho',valorGanho);
+        const r=await fetch(base+'reducao/'+encodeURIComponent(dirname)+'?'+params.toString(),
+            {credentials:'include'});
+        if(!r.ok) throw new Error(await r.text());
+        const blob=await r.blob();
+        if(!blob.size || !r.headers.get('Content-Type')?.includes('spreadsheetml'))
+            throw new Error('O arquivo de resultados não foi recebido.');
+        const url=URL.createObjectURL(blob);
+        const link=document.createElement('a');
+        link.href=url;
+        link.download='resultados.xlsx';
+        document.body.appendChild(link);link.click();link.remove();
+        setTimeout(()=>URL.revokeObjectURL(url),30000);
+        status.textContent='Resultados gerados.';
+    } catch(err) {
+        status.textContent='Não foi possível gerar os resultados.';
+        window.alert(err.message);
+    } finally {resultadosEmCurso=false;}
 }

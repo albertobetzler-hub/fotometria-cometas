@@ -3,7 +3,7 @@ from bokeh.embed import components
 from bokeh.events import ButtonClick
 from bokeh.models import ColumnDataSource, DataTable, TableColumn, PointDrawTool, Spinner, WheelZoomTool,\
     RadioGroup, CustomJS, Paragraph, Button, Slider, Toggle, Div, Tabs, TabPanel, CDSView,\
-    GroupFilter, Select, OpenURL
+    GroupFilter, Select, OpenURL, TextInput
 from bokeh.layouts import column, row
 from bokeh import __version__ as ver
 
@@ -302,15 +302,17 @@ def plotfits(dirname):
 
     catalogo_fotometrico = Select(title='Catálogo fotométrico', value='auto',
         options=[('auto','Automático (Gaia → 2MASS)'),('gaia','Comparar 2MASS e Gaia')])
+    ganho_detector = TextInput(title='Ganho (e⁻/ADU, opcional)', value='',
+                                placeholder='Se souber, ex.: 1,3')
     reduzir = Button(label='Resultados', button_type='primary')
     reduzir.js_on_click(CustomJS(args=dict(source=source,base=request.url_root, dirname=dirname,
-                                           catalogo=catalogo_fotometrico), code='''
-    salvar_e_reduzir(source,base,dirname,catalogo.value);
+                                           catalogo=catalogo_fotometrico,ganho=ganho_detector), code='''
+    salvar_e_reduzir(source,base,dirname,catalogo.value,ganho.value);
     '''))
     print("URL: ", f"{request.url_root}reducao/{dirname}")
     div, script = components(row(column(contrast,spinner,radio_title,radio_group, reset,copiar,auto,salvar, width=300),\
         column(graficos, tabela, sizing_mode='scale_width'),\
-        column(text1,text2,seletor,text3,send_astrometry,movimento,text4,catalogo_fotometrico, reduzir, width=200)))
+        column(text1,text2,seletor,text3,send_astrometry,movimento,ganho_detector,text4,catalogo_fotometrico, reduzir, width=200)))
 
     return render_template('plot.html', the_div=div, the_script=script,filename=dirdata['name'],bokeh=ver,dirname=dirname)
 
@@ -1119,7 +1121,7 @@ def uploaded_file(pathname,filename):
 from reducao_cientifica import processar
 
 
-def _fotometria_completa(pasta,datadir,table,quadros,resultados,opcoes,painel,dirname):
+def _fotometria_completa(pasta,datadir,table,quadros,resultados,opcoes,painel,dirname,consulta_variaveis=None):
     from io import BytesIO
     from flask import send_file
     from pathlib import Path
@@ -1129,7 +1131,7 @@ def _fotometria_completa(pasta,datadir,table,quadros,resultados,opcoes,painel,di
     from astrometria_mpc import instante_central
     from metadados_fits import sugerir
     nome='comparacao_2mass_gaia.xlsx' if opcoes.get('catalogo')=='gaia' else 'reducao_reformulada.xlsx'
-    gain=opcoes.get('ganho','')
+    gain=str(opcoes.get('ganho','') or '').strip().replace(',','.')
     ganho=float(gain) if gain else None
     if ganho is not None and (not np.isfinite(ganho) or ganho<=0):
         raise ValueError('Ganho eletrônico deve ser positivo.')
@@ -1176,6 +1178,7 @@ def _fotometria_completa(pasta,datadir,table,quadros,resultados,opcoes,painel,di
             raise ValueError('Solução de placa não disponível; investigação do campo não efetuada.')
         livro,medidas,linhas,avisos,variaveis,mov,consultas=investigar(
             pasta,datadir,wcs_path,float(session.get('r',datadir.get('r',8))),codigo,convencao,
+            consulta_catalogo=consulta_variaveis,
             fotometria=dict(tabela=table,resultados=resultados,quadros_objeto=quadros,
                 principal=principal,obs_code=code,mode=modo,ganho=ganho,somente_variaveis=not painel,
                 centroide_fwhm=session.get('centroide_fwhm',{})))
@@ -1239,6 +1242,15 @@ def reducao(dirname, opcoes=None, painel=False):
         table = pd.read_excel(pasta / 'data.xlsx')
         opcoes = request.args if opcoes is None else opcoes
         pedido_gaia = opcoes.get('catalogo') == 'gaia'
+        # Os coeficientes só são ajustados após identificar as variáveis.
+        from investigar_campo import preparar_variaveis
+        consulta_variaveis = None
+        wcs_path = Path(session.get('wcs','')).resolve()
+        if wcs_path.parent == pasta and wcs_path.name.endswith('.solved-wcs') and wcs_path.is_file():
+            table, consulta_variaveis = preparar_variaveis(
+                pasta,datadir,wcs_path,table,opcoes.get('convencao',''))
+            app.logger.info('Variáveis Gaia/VSX: %s marcações de comparação excluídas da calibração.',
+                            int(table.variavel_catalogada.sum()))
         if pedido_gaia:
             from comparacao_gaia import comparar, quadros_comparacao
             comparacao = comparar(table, datadir)
@@ -1308,7 +1320,7 @@ def reducao(dirname, opcoes=None, painel=False):
             por_exposicao[numero] = jd
         if pedido_gaia:
             quadros=quadros_comparacao(*comparacao,datadir,por_exposicao)
-            return _fotometria_completa(pasta,datadir,table,quadros,comparacao[0],opcoes,painel,dirname)
+            return _fotometria_completa(pasta,datadir,table,quadros,comparacao[0],opcoes,painel,dirname,consulta_variaveis)
         res = resultado['Resumo']
         catalogos = resultado['Catalogo'].set_index('exposicao')
         registros = []
@@ -1329,7 +1341,7 @@ def reducao(dirname, opcoes=None, painel=False):
                 linha['Alerta'] = (linha['Alerta']+'; ' if linha['Alerta'] else '')+'JD ausente no cabeçalho FITS.'
             registros.append(linha)
         return _fotometria_completa(pasta,datadir,table,{'Resultados':pd.DataFrame(registros)},
-            {'Automático':resultado},opcoes,painel,dirname)
+            {'Automático':resultado},opcoes,painel,dirname,consulta_variaveis)
     except (ValueError, KeyError, FileNotFoundError, IndexError) as exc:
         return f'Não foi possível reduzir os dados: {str(exc)}', 400
 

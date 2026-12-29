@@ -9,7 +9,6 @@
   </head>
   <body>
     <h2>Marque o objeto (obj) na imagem de referência, ajuste o raio e use a seleção automática de estrelas e céu. A seleção manual continua disponível.</h2>
-    <form action="{{ url_for('investigar_campo', dirname=dirname) }}" method="get" target="_blank"><button type="submit">Investigar campo</button></form>
     {{ the_div|safe }}
     <!-- Após um erro para a jquery-ui no console pedi pra uma IA construir essas linhas para inserir essa biblioteca -->
     <!-- Inclua o jQuery -->
@@ -23,7 +22,7 @@
       Ref.: https://docs.bokeh.org/en/latest/docs/user_guide/output/embed.html
       troque a versão do bokeh pela que está usando atualmente
     -->
-    <script type=text/javascript src="{{ url_for('static', filename='js/scripts.js') }}"></script>
+    <script type=text/javascript src="{{ url_for('static', filename='js/scripts.js',v='resultados4') }}"></script>
     <script src="https://cdn.bokeh.org/bokeh/release/bokeh-{{ bokeh|safe }}.min.js"
         crossorigin="anonymous"></script>
     <script src="https://cdn.bokeh.org/bokeh/release/bokeh-widgets-{{ bokeh|safe }}.min.js"
@@ -34,12 +33,7 @@
         crossorigin="anonymous"></script>
     <script src="https://cdn.bokeh.org/bokeh/release/bokeh-mathjax-{{ bokeh|safe }}.min.js"
         crossorigin="anonymous"></script>
-    <section id="resultados-integrados" hidden style="margin:24px 0;padding:16px;border:1px solid #bbb">
-      <h2>Resultados da análise</h2>
-      <div role="tablist"><button type="button" role="tab" id="aba-foto" onclick="abrir_aba_resultado('foto')">Fotometria</button> <button type="button" role="tab" id="aba-astro" onclick="abrir_aba_resultado('astro')">Astrometria (MPC)</button></div>
-      <div id="painel-foto" role="tabpanel"><p>Redução fotométrica das marcações salvas.</p><a id="baixar-fotometria">Baixar Excel</a></div>
-      <div id="painel-astro" role="tabpanel" hidden></div>
-    </section>
+    <p id="estado-resultados" role="status" aria-live="polite"></p>
     {{ the_script|safe }}
   </body>
 </html>

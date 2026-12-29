@@ -217,6 +217,77 @@ def _variaveis(name, cat, dados, utc):
     return info
 
 
+def preparar_variaveis(pasta, datadir, wcs_path, tabela, convencao='', consulta_catalogo=None):
+    """Identifica variáveis ANTES da calibração, sem alterar as medições.
+
+    Reutiliza exatamente as consultas do inventário para a fotometria posterior.
+    A máscara é aplicada a todas as bandas de cada SID associado; preserva o
+    objeto, o céu e os fluxos/centróides de todas as fontes.
+    """
+    consulta = consulta_catalogo or _catalogo
+    pasta, wcs_path = Path(pasta), Path(wcs_path)
+    ref = wcs_path.name.removesuffix(SUFIXO)
+    if ref not in [f for b in ('fitsB','fitsV','fitsR') for f in datadir.get(b,[])]:
+        raise ValueError('Solução de placa não corresponde à sessão.')
+    img, hdr = fits.getdata(pasta/ref, header=True)
+    w = _wcs(wcs_path, img.shape)
+    c, radius, tol = _geometria(w, img.shape)
+    try:
+        utc, _ = instante_central(hdr, convencao)
+    except (ValueError, TypeError, OverflowError):
+        utc = None
+    # A mesma posição catalogada e a mesma tolerância do inventário.
+    dados = (w, img.shape, (np.empty((0,2)), None, None), tol, None, ref)
+    del img
+    out = tabela.copy()
+    out['variavel_catalogada'] = False
+    src = out.loc[out.tipo.eq('src')]
+    refsrc = src.loc[src.banda.astype(str).str.endswith(':'+ref)]
+    coords = src[['ra','dec']].apply(pd.to_numeric,errors='coerce').to_numpy(float)
+    xy = refsrc[['x','y']].apply(pd.to_numeric,errors='coerce').to_numpy(float)
+    goodxy = np.isfinite(xy).all(axis=1)
+    if goodxy.any():
+        sc = w.pixel_to_world(xy[goodxy,0],xy[goodxy,1]).icrs
+        refcoords = np.column_stack((sc.ra.deg,sc.dec.deg))
+    else:
+        refcoords = np.empty((0,2))
+    cache = {}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        consultas = [(label, cat, pool.submit(consulta,c,radius,cat,cols))
+                     for label,cat,cols in [('Gaia DR3','I/355/gaiadr3',GAIA),
+                                           ('AAVSO VSX','B/vsx/vsx',VSX)]]
+        for label, cat, future in consultas:
+            try:
+                catalogo, servidor = future.result()
+                rows = _variaveis(label,catalogo,dados,utc)
+                if rows:
+                    pos = np.array([[r['ra_catalogo_deg'],r['dec_catalogo_deg']] for r in rows])
+                    tree = cKDTree(_xyz(pos[:,0],pos[:,1]))
+                    chord = 2*np.sin(np.deg2rad(tol/3600.)/2)
+                    def coincidem(a):
+                        good = np.isfinite(a).all(axis=1)&(np.abs(a[:,1])<=90)
+                        hit = np.zeros(len(a),dtype=bool)
+                        if good.any():
+                            d,_ = tree.query(_xyz(a[good,0],a[good,1]))
+                            hit[good] = d <= chord
+                        return hit
+                    idx = src.index[coincidem(coords)].union(refsrc.index[goodxy][coincidem(refcoords)])
+                    out.loc[idx,'variavel_catalogada'] = True
+                cache[cat] = (catalogo,servidor)
+            except Exception as exc:
+                cache[cat] = exc
+    if 'sid' in out:
+        ids = out.loc[out.variavel_catalogada & out.sid.notna(),'sid']
+        out.loc[out.tipo.eq('src') & out.sid.notna() & out.sid.isin(ids),'variavel_catalogada'] = True
+    def consulta_previa(centro, raio, nome, colunas):
+        # Nenhuma variável nova descoberta depois do ajuste por uma segunda consulta.
+        resposta = cache[nome]
+        if isinstance(resposta,Exception):
+            raise resposta
+        return resposta
+    return out, consulta_previa
+
+
 def _candidatos(gaia,vsx,table,images,refdados,mov,status,raio):
     """Inventário de detecções sem contraparte posicional, não descobertas.
     Comparação com Gaia/VSX/SkyBoT só quando as consultas foram confirmadas.
