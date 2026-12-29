@@ -80,6 +80,7 @@ def consultar_skybot(c, radius, utc, codigo):
             raise ValueError('SkyBoT: coordenadas ausentes.')
         a = SkyCoord(str(ra), str(de), unit=(u.hourangle,u.deg), frame='icrs')
         rows.append(dict(identificacao=str(x['Name']), classe=str(x['Class']),
+                         numero_mpc=str(x.get('Num') or ''),
                          ra_prevista_deg=float(a.ra.deg), dec_prevista_deg=float(a.dec.deg),
                          V_prevista=_numero(x.get('VMag (mag)')),
                          erro_efemeride_arcsec=_numero(x.get('Err (arcsec)')),
@@ -360,6 +361,8 @@ def investigar(pasta, datadir, wcs_path, raio, codigo='', convencao='', consulta
     if convencao not in ('','inicio','meio','fim'):
         raise ValueError('Convenção temporal inválida.')
     somente_variaveis=bool(fotometria and fotometria.get('somente_variaveis'))
+    # Resultados: consultar móveis sem reabrir a investigação completa.
+    buscar_moveis=not somente_variaveis or bool(fotometria and fotometria.get('moveis_conhecidos'))
     consulta_catalogo = consulta_catalogo or _catalogo
     skybot = skybot or consultar_skybot
     files = [(b.removeprefix('fits'),f) for b in ('fitsB','fitsV','fitsR') for f in datadir.get(b,[])]
@@ -447,10 +450,10 @@ def investigar(pasta, datadir, wcs_path, raio, codigo='', convencao='', consulta
                     imagens_fotometria[filename] = dict(w=w,det=det,utc=utc,hdr=hdr,origem=origem)
                 if err:
                     status.append(dict(servico='Detecção',imagem=filename,status='Indisponível',detalhe=err))
-                if not somente_variaveis:
+                if buscar_moveis:
                     jobs.append((filename,pool.submit(consultar_movel,filtro,filename,w,shape,cc,rr,tt,utc,det,err,origem)))
             except Exception as exc:
-                status.append(dict(servico='Detecção' if somente_variaveis else 'SkyBoT',imagem=filename,status='Não consultado',detalhe=str(exc)))
+                status.append(dict(servico='SkyBoT' if buscar_moveis else 'Detecção',imagem=filename,status='Não consultado',detalhe=str(exc)))
         for label,f in fs:
             try:
                 cat,servidor = f.result()

@@ -494,7 +494,8 @@ def _selecionar_wcs(w, ref_xy, confiavel, xy, catalogo, t, referencia, is_ref,
     return escolhido
 
 
-def exportar(pasta, datadir, tabela, wcs_path, raio, form, consulta=None, fwhm_map=None, resolver_independente=None):
+def exportar(pasta, datadir, tabela, wcs_path, raio, form, consulta=None, fwhm_map=None, resolver_independente=None,
+             solucoes_validadas=None):
     from astropy.io import fits
     from astropy.wcs import WCS
     meta=metadados(form)
@@ -612,6 +613,8 @@ def exportar(pasta, datadir, tabela, wcs_path, raio, form, consulta=None, fwhm_m
                     row['alerta']=f'{exc} rmsRA/rmsDec omitidos no ADES.'
                 row['status']='Validada; revisar optocentro e metadados'
                 aceitas.append(row)
+                if solucoes_validadas is not None:
+                    solucoes_validadas[filename]=(w_sel,catalogo,t)
             except (ValueError,TypeError,KeyError,OSError,OverflowError,np.linalg.LinAlgError) as exc:
                 row['alerta']=str(exc)
     if len(instrumentos)>1:

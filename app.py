@@ -1181,6 +1181,7 @@ def _fotometria_completa(pasta,datadir,table,quadros,resultados,opcoes,painel,di
             consulta_catalogo=consulta_variaveis,
             fotometria=dict(tabela=table,resultados=resultados,quadros_objeto=quadros,
                 principal=principal,obs_code=code,mode=modo,ganho=ganho,somente_variaveis=not painel,
+                moveis_conhecidos=not painel,
                 centroide_fwhm=session.get('centroide_fwhm',{})))
     except Exception as exc:
         # Uma falha na investigação jamais impede a entrega da redução original.
@@ -1202,12 +1203,15 @@ def _fotometria_completa(pasta,datadir,table,quadros,resultados,opcoes,painel,di
         for k in ('codigo','designacao','tipo_id','observador','medidor','design','abertura','detector','convencao'):
             if opcoes.get(k): meta[k]=opcoes[k]
         # Conflitos de instrumento ou metadados ausentes não são inventados.
+        solucoes_validadas={}
         try:
-            dados_astro=astrometria_mpc(dirname,opcoes=meta,como_buffer=True)
+            dados_astro=astrometria_mpc(dirname,opcoes=meta,como_buffer=True,
+                                       solucoes_validadas=solucoes_validadas)
         except Exception as exc:
             app.logger.exception('Astrometria indisponível no relatório integrado')
             dados_astro=(str(exc),400)
-        final=montar(datadir,resultados,principal,medidas,avisos,consultas,meta,dados_astro)
+        final=montar(datadir,resultados,principal,medidas,avisos,consultas,meta,dados_astro,
+                     moveis=mov,solucoes_validadas=solucoes_validadas)
         return send_file(final,as_attachment=True,download_name='resultados.xlsx',
             mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
     def gravar(nome,conteudo):
@@ -1347,7 +1351,7 @@ def reducao(dirname, opcoes=None, painel=False):
 
 
 @app.route('/astrometria_mpc/<dirname>', methods=['GET','POST'])
-def astrometria_mpc(dirname,opcoes=None,como_buffer=False):
+def astrometria_mpc(dirname,opcoes=None,como_buffer=False,solucoes_validadas=None):
     """Saída independente. Não modifica FITS, WCS ou a redução fotométrica."""
     from pathlib import Path
     from flask import send_file
@@ -1423,7 +1427,7 @@ def astrometria_mpc(dirname,opcoes=None,como_buffer=False):
                 return WCS(solution).celestial
             z=exportar(pasta,datadir,tabela,wcs_path,float(session.get('r',datadir.get('r',8))),
                        request.form if opcoes is None else opcoes,fwhm_map=session.get('centroide_fwhm', {}),
-                       resolver_independente=resolver_independente)
+                       resolver_independente=resolver_independente,solucoes_validadas=solucoes_validadas)
             if como_buffer: return z
             return send_file(z,as_attachment=True,download_name='astrometria_mpc.zip',mimetype='application/zip')
         from metadados_fits import sugerir
